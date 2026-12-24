@@ -20,8 +20,8 @@ No video hardware. Better compression than H.264.</p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
-<p align="center"><a href="docs/board.mp4"><img src="docs/board.webp" width="800" alt="A film playing on the ESP32-S3 board with live statistics: 24 fps, 0 late frames"></a><br>
-<sub>Filmed on a Waveshare ESP32-S3-Touch-LCD-7 at 800x448, 24 fps, 400 kbps. <a href="docs/board.mp4">Watch the full video</a> (no sound).<br>
+<p align="center"><a href="https://youtu.be/s5uoTiaUXoc"><img src="docs/board.webp" width="800" alt="A film playing on the ESP32-S3 board with live statistics: 24 fps, 0 late frames"></a><br>
+<sub>Filmed on a Waveshare ESP32-S3-Touch-LCD-7 at 800x448, 24 fps, 400 kbps. <a href="https://youtu.be/s5uoTiaUXoc">Watch the full video on YouTube</a> or <a href="docs/board.mp4">as an MP4</a> (no sound).<br>
 Clip: Tears of Steel, (CC) Blender Foundation.</sub></p>
 
 <p align="center"><img src="docs/quality.png" width="800" alt="Two film frames, source on the left and ELV1 on the right"><br>
