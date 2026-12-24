@@ -9,6 +9,18 @@ on-screen UI, on a chip with no video hardware and no GPU.
 
 **Tested on:** [Waveshare ESP32-S3-Touch-LCD-7](https://www.waveshare.com/esp32-s3-touch-lcd-7.htm) (ESP32-S3 at 2 x 240 MHz, 8 MB PSRAM, 800x480 RGB panel, SD card).
 
+**Bits needed for the same quality** (800x448, x264 and x265 at `veryslow`)
+
+![Bits needed for the same quality](docs/bits.svg)
+
+ELV1 is about as efficient as H.264 High, but stays inside the CPU budget of the chip while doing it. The Baseline profile,
+which the fast ESP32 decoders support, needs about 50% more bits. By SSIM the order is the same: H.265 81, ELV1 100,
+High 111, Baseline 159. Reproduce it with `tools/compare.py`.
+
+**400 kbps, 1.5x crops, source on the left**
+
+![Source and ELV1 side by side](docs/quality.png)
+
 | Measured on the board, screen on, audio decoding on | |
 |---|---|
 | Picture | 800x448, 24 fps, 400 kbps, Y-PSNR 39.4 dB |
@@ -51,18 +63,6 @@ They are great codecs, and H.265 compresses better than ELV1. The problem is dec
 
 The other rows are figures published by those projects, on their own clips and boards, so read them as orders of magnitude.
 VideoJet is much faster on mostly static screens, which is what it was built for.
-
-**Bits needed for the same quality** (800x448, x264 and x265 at `veryslow`)
-
-![Bits needed for the same quality](docs/bits.svg)
-
-ELV1 is about as efficient as H.264 High, but stays inside the CPU budget of the chip while doing it. The Baseline profile,
-which the fast ESP32 decoders support, needs about 50% more bits. By SSIM the order is the same: H.265 81, ELV1 100,
-High 111, Baseline 159. Reproduce it with `tools/compare.py`.
-
-**400 kbps, 1.5x crops, source on the left**
-
-![Source and ELV1 side by side](docs/quality.png)
 
 ## How is that possible?
 
