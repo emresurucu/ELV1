@@ -1,7 +1,9 @@
-# ELV1: 800x448 film playback on an ESP32-S3
+# ELV1: Real-time 24 FPS video on an ESP32-S3
 
-**A video codec designed around a few-dollar microcontroller.** 24 fps, full motion, B-frames, sound decoding, seeking and an
-on-screen UI, on a chip with no video hardware and no GPU.
+**Full-motion 800x448 film. No video hardware. Better compression than H.264.**
+
+A video codec built from scratch for a few-dollar microcontroller. At the same quality it needs 6% fewer bits than H.264 High
+and 34% fewer than H.264 Baseline ([how we measured](#why-not-just-h264-or-h265)).
 
 ![Decoded ELV1 output](docs/demo.webp)
 
@@ -19,7 +21,7 @@ They are great codecs, and H.265 compresses better than ELV1. The problem is dec
 
 ![Bits needed for the same quality](docs/bits.svg)
 
-ELV1 is about as efficient as H.264 High, but stays inside the CPU budget of the chip while doing it. The Baseline profile,
+ELV1 beats H.264 High by a small margin and stays inside the CPU budget of the chip while doing it. The Baseline profile,
 which the fast ESP32 decoders support, needs about 50% more bits. By SSIM the order is the same: H.265 81, ELV1 100,
 High 111, Baseline 159. Reproduce it with `tools/compare.py`.
 
