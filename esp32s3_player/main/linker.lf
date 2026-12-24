@@ -1,0 +1,9 @@
+# Keep the decoder and color conversion, code and tables, in internal RAM. Running from flash, the 32 KB
+# instruction cache shared by both cores is not enough and heavy scenes run late.
+[mapping:elv1_player]
+archive: libmain.a
+entries:
+    decode (noflash)
+    ui (noflash)
+    elv_pie (noflash)
+    yuv_rgb565 (noflash)

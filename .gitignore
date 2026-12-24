@@ -1,0 +1,15 @@
+.DS_Store
+# ESP-IDF
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+# PC tools
+/encoder/elvenc
+/encoder/elvdec
+/audio_enc/elvaenc
+/simd_test/hash
+/simd_test/pietest
+/simd_test/fuzz
+compare_out/
