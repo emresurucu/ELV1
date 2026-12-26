@@ -117,6 +117,7 @@ struct Work {
   uint8_t skip_left, skip_top[MAXW / 16 + 1];
   uint8_t intra_left, intra_top[MAXW / 16 + 1];
   uint8_t mode_left[4] ELV_ALIGN16, mode_top[MAXW / 4] ELV_ALIGN16;  // intra mode per 4x4
+  uint8_t block32[MAXW / 32 + 1];  // Block32 of each pair of MB columns, in this pair of MB rows
 
   // Unfiltered last row of the MB row above (Y, U, V). It starts at TOP_START, so that SIMD can copy it; the
   // pixels just before and after are read too, by blocks at the frame edges.
@@ -144,7 +145,7 @@ struct Work {
 };
 
 // File: header (FILE_HDR bytes), groups, index.
-//   0-3 "ELV3" | 4 width | 6 height | 8 frame rate numerator | 10 denominator (all 16 bit)
+//   0-3 "ELV4" ("ELV3": the same without 32x32 blocks) | 4 width | 6 height | 8 frame rate numerator | 10 denominator (all 16 bit)
 //   12 frame count | 16 index offset in the file | 20 number of I frames in the index (all 32 bit)
 //   24 audio packet duration, ms (0 = no audio) | 26 samples to drop from the start of decoded audio (16 bit) | 28-31 zero
 // Each group starts with an I frame and decodes on its own: group header, audio of that span, frames.
@@ -168,7 +169,7 @@ static inline bool read_file_header(const uint8_t* b, FileHeader& h) {
   h.key_count = read_u32(b + 20);
   h.audio_packet_ms = b[24] | b[25] << 8;
   h.audio_skip = b[26] | b[27] << 8;
-  return b[0] == 'E' && b[1] == 'L' && b[2] == 'V' && b[3] == '3' && h.W > 0 && h.W <= MAXW && h.W % 16 == 0 &&
+  return b[0] == 'E' && b[1] == 'L' && b[2] == 'V' && (b[3] == '3' || b[3] == '4') && h.W > 0 && h.W <= MAXW && h.W % 16 == 0 &&
          h.H > 0 && h.H <= MAX_SIDE && h.H % 16 == 0 && h.fps_num && h.fps_den;
 }
 
@@ -205,6 +206,7 @@ struct FrameInfo {
   int store;  // slot the frame was written to
   int disp;   // display index from the start of the file (24 bit)
   int db;     // deblocking filter strength
+  bool has_block32;  // MBs may be joined to 32x32 blocks
   uint32_t size;  // bytes excluding the header
   bool ok;
 };
@@ -313,6 +315,23 @@ ELV_FAST static int read_mvd(RangeDecoder& rc, Contexts& c, int axis) {
   return rc.bypass() ? -magnitude : magnitude;
 }
 
+// Reference and vectors of one part; m: top left 8x8 of the block, (bx, by, bw): the part, in 8x8 units
+ELV_AI MotionInfo read_part_motion(RangeDecoder& rc, Contexts& c, const MotionInfo* m, int stride, int bx, int by,
+                                   int bw, int frame_type) {
+  const int ref_context = frame_type == FRAME_P ? 0 : 1;
+  MotionInfo info;
+  info.residual = RESIDUAL_NONE;
+  info.ref = rc.bit(c.ref_list[ref_context][0]) ? 1 + rc.bit(c.ref_list[ref_context][1]) : 0;
+  info.mv[0][0] = info.mv[0][1] = info.mv[1][0] = info.mv[1][1] = 0;
+  for (int l = first_list(info); l <= last_list(info); l++) {
+    int pred_x, pred_y;
+    mv_pred(m, stride, bx, by, bw, l, pred_x, pred_y);
+    info.mv[l][0] = pred_x + read_mvd(rc, c, 0);
+    info.mv[l][1] = pred_y + read_mvd(rc, c, 1);
+  }
+  return info;
+}
+
 // Read the partitioning, references and vectors of a non-merge MB.
 ELV_AI void read_motion(Work& work, Contexts& c, MotionInfo* m, int stride, int frame_type) {
   RangeDecoder& rc = work.rc;
@@ -322,18 +341,7 @@ ELV_AI void read_motion(Work& work, Contexts& c, MotionInfo* m, int stride, int 
   for (int part = 0; part < PART_COUNT[partition]; part++) {
     const int bx = PART_X[partition][part], by = PART_Y[partition][part];
     const int bw = PART_W[partition], bh = PART_H[partition];
-    const int ref_context = frame_type == FRAME_P ? 0 : 1;
-
-    MotionInfo info;
-    info.residual = RESIDUAL_NONE;
-    info.ref = rc.bit(c.ref_list[ref_context][0]) ? 1 + rc.bit(c.ref_list[ref_context][1]) : 0;
-    info.mv[0][0] = info.mv[0][1] = info.mv[1][0] = info.mv[1][1] = 0;
-    for (int l = first_list(info); l <= last_list(info); l++) {
-      int pred_x, pred_y;
-      mv_pred(m, stride, bx, by, bw, l, pred_x, pred_y);
-      info.mv[l][0] = pred_x + read_mvd(rc, c, 0);
-      info.mv[l][1] = pred_y + read_mvd(rc, c, 1);
-    }
+    const MotionInfo info = read_part_motion(rc, c, m, stride, bx, by, bw, frame_type);
     for (int y = 0; y < bh; y++)
       for (int x = 0; x < bw; x++) m[(by + y) * stride + bx + x] = info;
   }
@@ -397,11 +405,8 @@ ELV_AI MotionInfo read_merge(FrameState& fs, const Macroblock& mb) {
   return candidates[index];
 }
 
-// Skipped MB: only note the motion; finish_run() predicts it together with its neighbors.
-ELV_AI void decode_skip(FrameState& fs, Macroblock& mb) {
-  MotionInfo* m = mb.mi;
-  const MotionInfo motion = read_merge(fs, mb);
-  m[0] = m[1] = m[fs.mi_stride] = m[fs.mi_stride + 1] = motion;
+// Note the motion of `count` MBs starting at mb; finish_run() predicts them together with their neighbors.
+ELV_AI void add_to_run(FrameState& fs, const Macroblock& mb, const MotionInfo& motion, int count) {
   if (fs.run.count && same_motion(fs.run.motion, motion)) {
     fs.uniform[mb.mx] = 2;
   } else {
@@ -410,7 +415,15 @@ ELV_AI void decode_skip(FrameState& fs, Macroblock& mb) {
     fs.run.motion = motion;
     fs.run.mx = mb.mx;
   }
-  fs.run.count++;
+  fs.run.count += count;
+}
+
+// Skipped MB: only note the motion; finish_run() predicts it together with its neighbors.
+ELV_AI void decode_skip(FrameState& fs, Macroblock& mb) {
+  MotionInfo* m = mb.mi;
+  const MotionInfo motion = read_merge(fs, mb);
+  m[0] = m[1] = m[fs.mi_stride] = m[fs.mi_stride + 1] = motion;
+  add_to_run(fs, mb, motion, 1);
 }
 
 // Other inter MBs: read the motion and write the prediction into the window.
@@ -527,24 +540,100 @@ ELV_STAGE void decode_chroma(FrameState& fs, Macroblock& mb, bool luma_coded) {
   }
 }
 
-// MB with a residual (which may still turn out empty)
-ELV_STAGE void decode_coded_macroblock(FrameState& fs, Macroblock& mb) {
+// Transform size, intra modes and residual, added to the prediction
+ELV_AI void decode_transforms(FrameState& fs, Macroblock& mb) {
   RangeDecoder& rc = fs.rc;
   Contexts& c = fs.c;
+  mb.tx = rc.bit(c.tx_size[mb.intra][0]) ? 1 + rc.bit(c.tx_size[mb.intra][1]) : 0;
+  const int coded = decode_luma(fs, mb);  // one bit per 8x8
+  decode_chroma(fs, mb, coded != 0);
+  if (coded) fs.uniform[mb.mx] = 0;
+  for (int i = 0; i < 4; i++) {
+    mb.mi[(i >> 1) * fs.mi_stride + (i & 1)].residual =
+        (coded >> i & 1) ? (mb.tx == 0 ? RESIDUAL_TX16 : RESIDUAL_CODED) : RESIDUAL_NONE;
+  }
+}
+
+// MB with a residual (which may still turn out empty)
+ELV_STAGE void decode_coded_macroblock(FrameState& fs, Macroblock& mb) {
   const int ms = fs.mi_stride;
   if (!mb.intra) {
     decode_inter_prediction(fs, mb);
   } else {
     for (int i = 0; i < 4; i++) mb.mi[(i >> 1) * ms + (i & 1)].ref = REF_INTRA;
   }
-  mb.tx = rc.bit(c.tx_size[mb.intra][0]) ? 1 + rc.bit(c.tx_size[mb.intra][1]) : 0;
-  const int coded = decode_luma(fs, mb);  // one bit per 8x8
-  decode_chroma(fs, mb, coded != 0);
-  if (coded) fs.uniform[mb.mx] = 0;
-  for (int i = 0; i < 4; i++) {
-    mb.mi[(i >> 1) * ms + (i & 1)].residual =
-        (coded >> i & 1) ? (mb.tx == 0 ? RESIDUAL_TX16 : RESIDUAL_CODED) : RESIDUAL_NONE;
+  decode_transforms(fs, mb);
+}
+
+// Residual of the two MBs of a 32x32 block in this MB row; mb: the left one. Their prediction is pending in the run.
+ELV_STAGE void decode_block32_residual(FrameState& fs, Macroblock mb) {
+  Work& work = fs.work;
+  bool left_coded = false;
+  mb.intra = false;
+  for (int i = 0; i < 2; i++) {
+    const bool coded = fs.rc.bit(fs.c.block32_residual[work.skip_left + work.skip_top[mb.mx]]);
+    work.skip_left = work.skip_top[mb.mx] = !coded;
+    if (left_coded) fs.uniform[mb.mx] = 1;
+    if (coded) {
+      finish_run(fs, mb);
+      decode_transforms(fs, mb);
+    }
+    left_coded = coded;
+    mb.mx++;
+    mb.mi += 2;
+    mb.y += 16;
+    mb.u += 8;
+    mb.v += 8;
   }
+}
+
+// Kind of the 32x32 block whose upper left MB is mb, and in m[0] its motion. Read in the upper of its two MB rows.
+ELV_AI int read_block32(FrameState& fs, const Macroblock& mb) {
+  RangeDecoder& rc = fs.rc;
+  Contexts& c = fs.c;
+  uint8_t* const kind = fs.work.block32 + (mb.mx >> 1);  // still holds the block above
+  if (mb.mx + 1 >= fs.mbw || mb.my + 1 >= fs.work.mbh) return *kind = BLOCK32_NONE;
+  const int neighbors = (mb.mx && kind[-1]) + (*kind != 0);
+  if (!rc.bit(c.block32[neighbors])) return *kind = BLOCK32_NONE;
+
+  *kind = rc.bit(c.block32_coded) ? BLOCK32_CODED : BLOCK32_SKIP;
+  if (*kind == BLOCK32_SKIP || rc.bit(c.block32_merge)) {
+    int index = 0;
+    while (index < 3 && rc.bit(c.block32_merge_index[index])) index++;
+    MotionInfo candidates[4];
+    merge_list(mb.mi, fs.mi_stride, fs.type != FRAME_P, candidates, index, 4);
+    mb.mi[0] = candidates[index];
+  } else {
+    mb.mi[0] = read_part_motion(rc, c, mb.mi, fs.mi_stride, 0, 0, 4, fs.type);
+  }
+  return *kind;
+}
+
+// The half of a 32x32 block that lies in this MB row; mb: its left MB. Returns false if the MBs are coded one by one.
+ELV_STAGE bool decode_block32(FrameState& fs, Macroblock& mb) {
+  Work& work = fs.work;
+  const int mx = mb.mx, ms = fs.mi_stride;
+  MotionInfo* m = mb.mi;
+  int kind;
+  if (mb.my & 1) {
+    kind = work.block32[mx >> 1];
+    if (kind) m[0] = m[-ms];
+  } else {
+    kind = read_block32(fs, mb);
+  }
+  if (!kind) return false;
+
+  m[0].residual = RESIDUAL_NONE;
+  const MotionInfo motion = m[0];
+  m[1] = m[2] = m[3] = m[ms] = m[ms + 1] = m[ms + 2] = m[ms + 3] = motion;
+  add_to_run(fs, mb, motion, 2);
+  fs.uniform[mx + 1] = 2;
+  PixelWord* const mode_top = (PixelWord*)&work.mode_top[mx * 4];
+  *(PixelWord*)work.mode_left = mode_top[0] = mode_top[1] = splat4(MODE_DC);
+  work.intra_left = work.intra_top[mx] = work.intra_top[mx + 1] = 0;
+  if (kind == BLOCK32_SKIP) work.skip_left = work.skip_top[mx] = work.skip_top[mx + 1] = 1;
+  else decode_block32_residual(fs, mb);
+  return true;
 }
 
 ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
@@ -575,6 +664,23 @@ ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
   }
   finish_run(fs, mb);  // intra prediction reads the pixels on the left
   decode_coded_macroblock(fs, mb);
+}
+
+// Decode one MB row; mb: its first MB
+ELV_STAGE void decode_row(FrameState& fs, Macroblock mb, bool joined) {
+  while (mb.mx < fs.mbw) {
+    mb.has_top_right = mb.has_top && mb.mx + 1 < fs.mbw;
+    int count = 1;
+    if (joined && !(mb.mx & 1) && decode_block32(fs, mb)) count = 2;
+    else decode_macroblock(fs, mb);
+    mb.mx += count;
+    mb.mi += 2 * count;
+    mb.y += 16 * count;
+    mb.u += 8 * count;
+    mb.v += 8 * count;
+    mb.has_left = true;
+  }
+  finish_run(fs, mb);
 }
 
 // ---- Decoder ------------------------------------------------------------------------------------
@@ -616,13 +722,14 @@ struct Decoder {
   }
 
   // Read only the frame header (HDR bytes):
-  //   0-2 size | 3 type (2 bit), filter strength (3 bit) | 4 qp | 5 two reference slots (4+4 bit)
+  //   0-2 size | 3 type (2 bit), filter strength (3 bit), 32x32 blocks (1 bit) | 4 qp | 5 two reference slots (4+4 bit)
   //   6 destination slot | 7-9 display index
   static FrameInfo peek(const uint8_t* data) {
     FrameInfo f;
     f.size = data[0] | data[1] << 8 | data[2] << 16;
     f.type = data[3] & 3;
     f.db = data[3] >> 2 & 7;
+    f.has_block32 = data[3] >> 5 & 1;
     f.qp = data[4] & 63;
     f.store = data[6] & 15;
     f.disp = data[7] | data[8] << 8 | data[9] << 16;
@@ -725,8 +832,10 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
     for (auto& window : work.windows)
       window.mi[0][i].ref = window.mi[1][i].ref = window.mi[2][i].ref = REF_OUTSIDE;
   for (int i = 0; i <= mbw; i++) work.skip_top[i] = work.intra_top[i] = 0;
+  for (uint8_t& kind : work.block32) kind = BLOCK32_NONE;
   for (int i = 0; i < W / 4; i++) work.mode_top[i] = MODE_DC;
 
+  const bool joined = f.has_block32 && f.type != FRAME_I;
   for (int my = 0; my < work.mbh; my++) {
     Work::Window& window = work.windows[my % ELV_NWIN];
     fs.uniform = window.uniform;
@@ -737,20 +846,16 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
 
     work.skip_left = work.intra_left = 0;
     for (int i = 0; i < 4; i++) work.mode_left[i] = MODE_DC;
-    for (int mx = 0; mx < mbw; mx++) {
-      Macroblock mb;
-      mb.mx = mx;
-      mb.my = my;
-      mb.mi = &window.mi[1][1 + mx * 2];
-      mb.y = Y + mx * 16;
-      mb.u = U + mx * 8;
-      mb.v = V + mx * 8;
-      mb.has_left = mx > 0;
-      mb.has_top = has_top;
-      mb.has_top_right = has_top && mx + 1 < mbw;
-      decode_macroblock(fs, mb);
-      if (mx + 1 == mbw) finish_run(fs, mb);
-    }
+    Macroblock mb;
+    mb.mx = 0;
+    mb.my = my;
+    mb.mi = &window.mi[1][1];
+    mb.y = Y;
+    mb.u = U;
+    mb.v = V;
+    mb.has_left = false;
+    mb.has_top = has_top;
+    decode_row(fs, mb, joined);
 
     // Save the unfiltered last row for the next row's intra prediction, then filter.
     for (int plane = 0; plane < 3; plane++) {
