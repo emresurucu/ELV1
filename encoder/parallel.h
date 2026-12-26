@@ -33,9 +33,9 @@ class ParallelEncoder {
   Totals totals;
 
   ParallelEncoder(int W, int H, Muxer& muxer) : W_(W), H_(H), muxer_(muxer) {
-    // References held by one job: ~14 frames x 16 quarter-pel planes
+    // References held by one job: ~14 frames x 8 search planes
     const double memory = double(sysconf(_SC_PHYS_PAGES)) * sysconf(_SC_PAGESIZE);
-    const double worker_bytes = 14. * 16 * (W + 2 * Picture::PAD) * (H + 2 * Picture::PAD);
+    const double worker_bytes = 14. * 8 * (W + 2 * Picture::PAD) * (H + 2 * Picture::PAD);
     const int cores = std::max(1u, std::thread::hardware_concurrency());
     int threads = opt.threads > 0 ? opt.threads : cores;
     threads = std::max(1, std::min(threads, int(memory * 0.3 / worker_bytes)));
@@ -81,24 +81,15 @@ class ParallelEncoder {
       queue_.erase(queue_.begin());
       lock.unlock();
 
-      EncoderState state;
       RateStats job_stats;
-      CoarseMotion coarse;
-      state.source = &job.frames;
-      state.coarse = &coarse;
-      state.qp = opt.qp;
-      state.codec.W = W_;
-      state.codec.H = H_;
-      state.codec.mbw = W_ / 16;
-      state.codec.mbh = H_ / 16;
-      encode_segment(state, job.key, job_stats);
+      vector<EncodedFrame> frames = SegmentEncoder(job.frames, W_, H_).encode(job.key, job_stats);
 
       lock.lock();
       stats.add(job_stats);
       const int count = job.frames.size();
       frames_held_ -= count;
       frames_done_ += count;
-      results_[number] = {std::move(state.out), count};
+      results_[number] = {std::move(frames), count};
       for (auto it = results_.begin(); it != results_.end() && it->first == written_; it = results_.erase(it)) {
         for (auto& frame : it->second.frames) totals.add(frame);
         muxer_.append(it->second.frames, it->second.count);

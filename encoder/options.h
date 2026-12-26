@@ -14,12 +14,12 @@ struct Options {
   double tick_cycles = 0;              // -tick budget per frame; 0 = 90% of one core (240 MHz)
   int key_interval = 240;              // -k    largest distance between two I frames
   int min_key_interval = 8;            //       avoids back-to-back expensive I frames on flashes and fast transitions
-  int gop = 8;                         // -g    mini-GOP size; 8 beats 4 and 2 in almost every group of a film
-  float lambda_scale = 0.13f;          // -l
+  int gop = 16;                        // -g    largest mini-GOP; 16 is used only where little changes, else 8
+  float lambda_scale = 0.11f;          // -l
   float lambda_b = 1.25f;              // -lb   lambda multiplier for B frames
   float lambda_b_nonref = 1.25f;       //       for non-reference B
   int qp_offset_i = -4;                // -ofs  I, then levels 1, 2, 3 of the B hierarchy
-  int qp_offset_b1 = 3, qp_offset_b2 = 4, qp_offset_b3 = 5;
+  int qp_offset_b1 = 3, qp_offset_b2 = 5, qp_offset_b3 = 6;
 };
 extern Options opt;
 

@@ -7,7 +7,11 @@
 
 // Motion found between source frames at 1/4 resolution. Shared by repeated attempts.
 struct CoarseMotion {
-  typedef std::shared_ptr<const vector<Mv>> Field;  // one vector per MB
+  struct Vectors {
+    vector<Mv> mv;     // one per MB
+    double error = 0;  // sum of absolute differences left after compensation
+  };
+  typedef std::shared_ptr<const Vectors> Field;
   std::mutex mutex;
   std::map<std::pair<int, int>, Field> fields;       // (frame, reference)
 

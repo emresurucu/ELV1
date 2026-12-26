@@ -58,12 +58,13 @@ struct CodecState {
   int W, H, mbw, mbh;
   Contexts contexts[3];
   std::array<PicturePtr, NREF> slots;
+  int deblock_strength[4] = {2, 2, 2, 2};  // last choice, by frame type
 };
 
 // sads and satds of the vectors tried for one MB, per 8x8. The 16x16, 16x8, 8x16 and 8x8 searches
 // mostly look at the same vectors; each 8x8 is computed once.
 struct MotionCostCache {
-  enum { SIZE = 1024 };
+  enum { SIZE = 256 };  // five of these should fit in the L2 cache next to the pixels
   struct Entry {
     uint32_t generation = 0;
     int x, y;
@@ -86,6 +87,21 @@ struct MotionCostCache {
   }
 };
 
+// How thoroughly the frames of one type are searched. Effort follows the bits: P frames are 1 in 8 but take
+// 40% of the bits, and their quality carries over to the frames predicted from them.
+struct Effort {
+  int fully_coded;           // inter candidates coded to compare their real cost
+  float candidate_range;     // ...if their preliminary cost is within this factor of the best
+  int precise_starts;        // starting vectors compared with SATD
+  int subpel_rounds;         // repetitions of the half and quarter pel steps
+  int bi_rounds;             // refinements of one vector of a bidirectional pair
+  float split_threshold;     // partitions are searched above this cost (in bits)
+  float split_gain;          // ...and coded if four separate 8x8s cost less than this fraction
+  int intra_modes;           // luma modes coded per block
+  float intra_threshold;     // intra is considered above this cost (in bits)
+};
+extern const Effort EFFORT[4];  // [FrameType]
+
 struct FrameEncoder {
   CodecState& codec;
   const Picture& source;
@@ -94,6 +110,7 @@ struct FrameEncoder {
 
   // Per-frame settings (set up in encode)
   int type, qstep;
+  Effort effort;
   float step;               // qstep, in pixel units
   float lambda;             // price of a bit in SSE terms
   float sqrt_lambda;        // price of a bit in SAD/SATD terms
@@ -131,8 +148,8 @@ struct FrameEncoder {
 
  private:
   // frame_encoder.cpp
-  template <class Writer>
-  void write_header(Writer& w, const MbChoice& mb, int mx, int my, MotionInfo* m);
+  template <class Writer, class Choice>  // Choice: MbChoice or InterCandidate
+  void write_header(Writer& w, const Choice& mb, int mx, int my, MotionInfo* m);
   void write_residual(const MbChoice& mb, int mx, int my);
   void encode_macroblock(int mx, int my);
   PicturePtr choose_deblocking(int qp, int& best_strength, double best_sse[3]);
@@ -152,22 +169,45 @@ struct FrameEncoder {
     float energy;  // distortion of leaving it empty
   };
   struct InterCandidate {
-    MbChoice mb;
-    float cost;  // preliminary SATD-scale cost
+    bool merge;
+    static const bool skip = false, intra = false;  // for write_header
+    int merge_index, partition;
+    MotionInfo motion[4];
+    float bits;    // header
+    float satd;
+    float cost;    // preliminary SATD-scale cost
+    double cycles;  // of the prediction
+    alignas(16) u8 luma[256];
   };
+  InterCandidate candidates[4 + 3 + 3];  // merge, 16x16, partitioned
+  int candidate_count;
+  float mode_tree_bits[NMODE], predicted_mode_bits[2];  // try_intra: bits of the luma modes
+
+  // Coefficient bit costs; they stay valid until the next MB is written.
+  CoefCosts coef_cost_tables[4];
+  bool coef_costs_valid[4];
+  const CoefCosts& coef_costs(int cls) {
+    if (!coef_costs_valid[cls]) coef_cost_tables[cls].build(*c, cls);
+    coef_costs_valid[cls] = true;
+    return coef_cost_tables[cls];
+  }
+
   BlockResult code_block(const u8* src, int src_stride, const u8* pred, int pred_stride, int log2n, int cls,
                          BitModel& cbf, int16_t* levels);
   float code_chroma(MbChoice& mb, int mx, int my, bool luma_coded);
   float code_inter_luma(const MbChoice& mb, MbChoice& out, int mx, int my, float limit);
-  float code_inter_residual(MbChoice& mb, int mx, int my, float limit);
+  float code_inter_residual(MbChoice& mb, int mx, int my, float limit, int first_tx);
+  bool residual_vanishes(const MbChoice& mb, int mx, int my);
   float code_intra_block(MbChoice& mb, int k, int mx, int my);
-  float estimate_intra(int mx, int my);
+  bool intra_may_win(int mx, int my);
   void try_intra(MbChoice& best, int mx, int my, MotionInfo* m);
   void try_inter(MbChoice& best, int mx, int my, MotionInfo* m);
-  float header_bits(const MbChoice& mb, int mx, int my, MotionInfo* m);
+  template <class Choice>
+  float header_bits(const Choice& mb, int mx, int my, MotionInfo* m);
 
   // motion_search.cpp
-  void predict_inter(MbChoice& mb, int mx, int my);
+  void predict_luma(const MotionInfo* m, int mx, int my, u8* out);
+  void predict_chroma(const MotionInfo* m, int mx, int my, u8* U, u8* V);
   Mv clamp_mv(int x, int y, int w, int h, Mv mv) const;
   void build_cycle_cost();
   float motion_cycle_cost(Mv mv, int w, int h) const {
@@ -177,13 +217,15 @@ struct FrameEncoder {
                   const u8* other);
   float search_motion(int list, int px, int py, int bx, int by, int w, int h, Mv pred, const vector<Mv>& candidates,
                       Mv& best, const u8* other = nullptr);
-  vector<InterCandidate> collect_inter_candidates(int mx, int my, MotionInfo* m);
+  void add_candidate(InterCandidate& candidate, int mx, int my, MotionInfo* m);
+  void collect_merge_candidates(int mx, int my, MotionInfo* m);
+  void collect_searched_candidates(int mx, int my, MotionInfo* m);
   MotionInfo refine_bidirectional(MotionInfo motion, int px, int py, const MotionInfo* m);
 };
 
 // For non-merge inter MBs also fills the `m` grid: the next partition's prediction looks at the previous.
-template <class Writer>
-void FrameEncoder::write_header(Writer& w, const MbChoice& mb, int mx, int my, MotionInfo* m) {
+template <class Writer, class Choice>
+void FrameEncoder::write_header(Writer& w, const Choice& mb, int mx, int my, MotionInfo* m) {
   if (type != FRAME_I) {
     const int index = my * codec.mbw + mx;
     auto neighbors = [&](const vector<u8>& grid) {
@@ -211,4 +253,17 @@ void FrameEncoder::write_header(Writer& w, const MbChoice& mb, int mx, int my, M
     for (int y = 0; y < bh; y++)
       for (int x = 0; x < bw; x++) m[(by + y) * mi_stride + bx + x] = motion;
   }
+}
+
+// Bit cost of the header. write_header may modify the grid, so the previous state is restored.
+template <class Choice>
+float FrameEncoder::header_bits(const Choice& mb, int mx, int my, MotionInfo* m) {
+  MotionInfo saved[4] = {m[0], m[1], m[mi_stride], m[mi_stride + 1]};
+  BitEstimator e;
+  write_header(e, mb, mx, my, m);
+  m[0] = saved[0];
+  m[1] = saved[1];
+  m[mi_stride] = saved[2];
+  m[mi_stride + 1] = saved[3];
+  return e.bits;
 }

@@ -1,26 +1,49 @@
 #include "frame_encoder.h"
 #include "metrics.h"
 
-void FrameEncoder::predict_inter(MbChoice& mb, int mx, int my) {
-  const MotionInfo* m = mb.motion;
-  if (same_motion(m[0], m[1]) && same_motion(m[0], m[2]) && same_motion(m[0], m[3])) {
-    predict_part(ref_planes, W, H, m[0], mx * 16, my * 16, 16, 16, (PixelWord*)mb.Y, 4,
-                 (PixelWord*)mb.U, (PixelWord*)mb.V, 2, scratch);
-    return;
+// Luma prediction from the search planes: the same samples elv.h computes, without filtering again.
+void FrameEncoder::predict_luma(const MotionInfo* m, int mx, int my, u8* out) {
+  const bool whole = same_motion(m[0], m[1]) && same_motion(m[0], m[2]) && same_motion(m[0], m[3]);
+  const int size = whole ? 16 : 8;
+  for (int i = 0; i < (whole ? 1 : 4); i++) {
+    const int x = mx * 16 + (i & 1) * 8, y = my * 16 + (i >> 1) * 8;
+    u8* dst = out + (i >> 1) * 128 + (i & 1) * 8;
+    alignas(16) u8 second[256];
+    for (int l = first_list(m[i]); l <= last_list(m[i]); l++) {
+      u8* target = l > first_list(m[i]) ? second : dst;
+      const Mv mv = {m[i].mv[l][0], m[i].mv[l][1]}, inside = clamp_mv(x, y, size, size, mv);
+      if (mv.x == inside.x && mv.y == inside.y) {
+        const Picture::Samples s = refs[l]->predicted(x, y, mv.x, mv.y);
+        const int S = refs[l]->search_stride;
+        average16(target, s.a, S, s.b ? s.b : s.a, S, size, size);
+      } else {  // merge candidates may point far outside
+        mc_luma(ref_planes[l].plane[0], W, H, x, y, mv.x, mv.y, size, size, (PixelWord*)target, 4, scratch);
+      }
+    }
+    if (m[i].ref == REF_BI) average16(dst, dst, 16, second, 16, size, size);
   }
-  for (int i = 0; i < 4; i++) {
-    const int bx = i & 1, by = i >> 1;
-    const int chroma_offset = by * 32 + bx * 4;
-    predict_part(ref_planes, W, H, m[i], mx * 16 + bx * 8, my * 16 + by * 8, 8, 8,
-                 (PixelWord*)(mb.Y + by * 128 + bx * 8), 4, (PixelWord*)(mb.U + chroma_offset),
-                 (PixelWord*)(mb.V + chroma_offset), 2, scratch);
+}
+
+void FrameEncoder::predict_chroma(const MotionInfo* m, int mx, int my, u8* U, u8* V) {
+  const bool whole = same_motion(m[0], m[1]) && same_motion(m[0], m[2]) && same_motion(m[0], m[3]);
+  const int size = whole ? 8 : 4;
+  for (int i = 0; i < (whole ? 1 : 4); i++) {
+    const int x = mx * 8 + (i & 1) * 4, y = my * 8 + (i >> 1) * 4, offset = (i >> 1) * 32 + (i & 1) * 4;
+    for (int l = first_list(m[i]); l <= last_list(m[i]); l++)
+      for (int p = 1; p < 3; p++) {
+        PixelWord* dst = (PixelWord*)((p == 1 ? U : V) + offset);
+        const bool second = l > first_list(m[i]);
+        mc_chroma(ref_planes[l].plane[p], W / 2, H / 2, x, y, m[i].mv[l][0], m[i].mv[l][1], size, size,
+                  second ? scratch.second : dst, second ? 4 : 2, scratch);
+        if (second) average_into(scratch.second, 4, dst, 2, size, size);
+      }
   }
 }
 
 // Approximate bit cost of a vector difference
 static float mvd_bits(int diff) {
-  diff = abs(diff);
-  return diff ? 2.2f + 1.7f * (31 - __builtin_clz(diff)) : 0.6f;
+  static const float bits[16] = {0.6f, 2.2f, 3.9f, 5.6f, 7.3f, 9.0f, 10.7f, 12.4f, 14.1f, 15.8f, 17.5f, 19.2f, 20.9f, 22.6f};
+  return bits[diff ? 32 - __builtin_clz(abs(diff)) : 0];
 }
 
 // Clip the vector so it stays inside the padded planes.
@@ -49,9 +72,15 @@ int FrameEncoder::cached_cost(MotionCostCache& cache, bool precise, int list, in
   int missing = wanted & ~e.known;
   if (missing) {
     const u8* src = source.plane(0) + py * W + px;
-    const u8* p = refs[list]->predicted(px, py, mv.x, mv.y);
-    int stride = refs[list]->quarter_stride;
+    const Picture::Samples samples = refs[list]->predicted(px, py, mv.x, mv.y);
+    const u8* p = samples.a;
+    int stride = refs[list]->search_stride;
     alignas(16) u8 average[256];
+    if (samples.b) {
+      average16(average, p, stride, samples.b, stride, 16, 16);
+      p = average;
+      stride = 16;
+    }
     if (other) {
       average16(average, p, stride, other, 16, 16, 16);
       p = average;
@@ -83,45 +112,48 @@ float FrameEncoder::search_motion(int list, int px, int py, int bx, int by, int 
                     const vector<Mv>& candidates, Mv& best, const u8* other) {
   const int x = px + bx, y = py + by;
   float best_cost = INFINITE_COST;
+  const Mv low = clamp_mv(x, y, w, h, {-32768, -32768}), high = clamp_mv(x, y, w, h, {32767, 32767});
   auto try_mv = [&](Mv mv, bool precise) {
-    mv = clamp_mv(x, y, w, h, mv);
+    mv.x = std::min(std::max(mv.x, low.x), high.x);
+    mv.y = std::min(std::max(mv.y, low.y), high.y);
     const float rate = sqrt_lambda * (mvd_bits(mv.x - pred.x) + mvd_bits(mv.y - pred.y)) +
                        (precise ? motion_cycle_cost(mv, w, h) : 0);
-    if (rate >= best_cost) return;
+    if (rate >= best_cost) return INFINITE_COST;
     MotionCostCache& cache = other ? bi_cache : precise ? satd_cache[list] : sad_cache[list];
     const float cost = rate + cached_cost(cache, precise, list, px, py, bx, by, w, h, mv, other);
     if (cost < best_cost) {
       best_cost = cost;
       best = mv;
     }
+    return cost;
   };
 
-  // Full-pel: start from the candidates, scan 8 neighbors (SAD). Step goes from 8 pixels to 1 at 16x16;
+  // Full-pel: start from the candidates, scan 8 neighbors (SAD). The step goes from 2 pixels to 1 at 16x16;
   // smaller blocks start from the 16x16 result, so 1 pixel is enough for them.
   if (!other) {
     for (Mv mv : candidates) try_mv({(mv.x + 2) & ~3, (mv.y + 2) & ~3}, false);
     static const Mv directions[8] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
-    for (int size = w + h == 32 ? 32 : 4; size >= 4; size >>= 1)
-      for (int iteration = 0; iteration < 8; iteration++) {
+    for (int size = w + h == 32 ? 8 : 4; size >= 4; size >>= 1)
+      for (int iteration = 0; iteration < 4; iteration++) {
         const Mv center = best;
         for (Mv d : directions) try_mv({center.x + d.x * size, center.y + d.y * size}, false);
         if (center.x == best.x && center.y == best.y) break;
       }
   }
 
-  // Half and quarter pel (SATD)
+  // Half and quarter pel (SATD): the 4 direct neighbors, then the diagonal between the better two
   best_cost = INFINITE_COST;
   try_mv(best, true);
   if (!other)
-    for (Mv mv : candidates) try_mv(mv, true);
-  for (int size = 2; size; size >>= 1)
-    for (int iteration = 0; iteration < 3; iteration++) {
-      const Mv center = best;
-      for (int dy = -1; dy <= 1; dy++)
-        for (int dx = -1; dx <= 1; dx++)
-          if (dx || dy) try_mv({center.x + dx * size, center.y + dy * size}, true);
-      if (center.x == best.x && center.y == best.y) break;
-    }
+    for (int i = candidates.size(), left = effort.precise_starts; i-- > 0 && left-- > 0;) try_mv(candidates[i], true);
+  for (int step = 0; step < 2 * effort.subpel_rounds; step++) {
+    const int size = step < effort.subpel_rounds ? 2 : 1;
+    const Mv center = best;
+    float cost[4];
+    static const Mv sides[4] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+    for (int i = 0; i < 4; i++) cost[i] = try_mv({center.x + sides[i].x * size, center.y + sides[i].y * size}, true);
+    try_mv({center.x + (cost[0] < cost[1] ? -size : size), center.y + (cost[2] < cost[3] ? -size : size)}, true);
+  }
   return best_cost;
 }
 
@@ -139,38 +171,47 @@ static const SearchBlock& search_block(int k) {
   return blocks[k];
 }
 
-// Collect merge candidates, 16x16 (uni and bi) and partitioned options with preliminary costs.
-vector<FrameEncoder::InterCandidate> FrameEncoder::collect_inter_candidates(int mx, int my, MotionInfo* m) {
-  const u8* src = source_at(0, mx, my);
-  const int px = mx * 16, py = my * 16;
-  vector<InterCandidate> result;
-  result.reserve(24);
-  auto add = [&](MbChoice& mb) {
-    predict_inter(mb, mx, my);
-    float bits = header_bits(mb, mx, my, m);
-    float cost = satd(src, W, mb.Y, 16, 16, 16) + sqrt_lambda * bits +
-                 (cycle_lambda > 0 ? cycle_lambda / lambda * sqrt_lambda * cycles_prediction(mb.motion) : 0);
-    result.push_back({mb, cost});
-  };
-  auto add_whole = [&](const MotionInfo& motion) {
-    MbChoice mb;
-    for (auto& k : mb.motion) k = motion;
-    add(mb);
-  };
+void FrameEncoder::add_candidate(InterCandidate& candidate, int mx, int my, MotionInfo* m) {
+  predict_luma(candidate.motion, mx, my, candidate.luma);
+  candidate.bits = header_bits(candidate, mx, my, m);
+  candidate.cycles = cycles_prediction(candidate.motion);
+  candidate.satd = satd(source_at(0, mx, my), W, candidate.luma, 16, 16, 16);
+  candidate.cost = candidate.satd + sqrt_lambda * candidate.bits + float(cycle_lambda / lambda * sqrt_lambda * candidate.cycles);
+  candidate_count++;
+}
 
-  // Merge
+void FrameEncoder::collect_merge_candidates(int mx, int my, MotionInfo* m) {
   MotionInfo merge[4];
   merge_list(m, mi_stride, type != FRAME_P, merge);
   for (int i = 0; i < 4; i++) {
     bool duplicate = false;
     for (int k = 0; k < i; k++) duplicate |= same_motion(merge[k], merge[i]);
     if (duplicate) continue;
-    MbChoice mb;
-    mb.merge = true;
-    mb.merge_index = i;
-    for (auto& k : mb.motion) k = merge[i];
-    add(mb);
+    InterCandidate& candidate = candidates[candidate_count];
+    candidate.merge = true;
+    candidate.merge_index = i;
+    candidate.partition = 0;
+    for (auto& k : candidate.motion) k = merge[i];
+    add_candidate(candidate, mx, my, m);
   }
+}
+
+// 16x16 (uni and bi) and partitioned options with preliminary costs. The merge candidates are already collected.
+void FrameEncoder::collect_searched_candidates(int mx, int my, MotionInfo* m) {
+  const u8* src = source_at(0, mx, my);
+  const int px = mx * 16, py = my * 16, merge_count = candidate_count;
+  auto add = [&](int partition, const MotionInfo (&motion)[4]) {
+    InterCandidate& candidate = candidates[candidate_count];
+    candidate.merge = false;
+    candidate.merge_index = 0;
+    candidate.partition = partition;
+    for (int i = 0; i < 4; i++) candidate.motion[i] = motion[i];
+    add_candidate(candidate, mx, my, m);
+  };
+  auto add_whole = [&](const MotionInfo& motion) {
+    const MotionInfo all[4] = {motion, motion, motion, motion};
+    add(0, all);
+  };
 
   const int list_count = refs[1] == refs[0] ? 1 : 2;
   Mv best_mv[2][9], pred[2];
@@ -199,9 +240,11 @@ vector<FrameEncoder::InterCandidate> FrameEncoder::collect_inter_candidates(int 
     sad_cache[l].clear();
     satd_cache[l].clear();
     starts[l].push_back({0, 0});
-    for (int i = 0; i < 4; i++)
-      if (merge[i].ref == l || merge[i].ref == REF_BI) starts[l].push_back({merge[i].mv[l][0], merge[i].mv[l][1]});
-    starts[l].push_back((*coarse[l])[my * codec.mbw + mx]);
+    for (int i = 0; i < merge_count; i++) {
+      const MotionInfo& merge = candidates[i].motion[0];
+      if (merge.ref == l || merge.ref == REF_BI) starts[l].push_back({merge.mv[l][0], merge.mv[l][1]});
+    }
+    starts[l].push_back(coarse[l]->mv[my * codec.mbw + mx]);
     mv_pred(m, mi_stride, 0, 0, 2, l, pred[l].x, pred[l].y);
     starts[l].push_back(pred[l]);
     search(l, 0);
@@ -211,8 +254,8 @@ vector<FrameEncoder::InterCandidate> FrameEncoder::collect_inter_candidates(int 
 
   // If the whole MB already fits well, the header bits of splitting are not won back.
   float whole_cost = INFINITE_COST;
-  for (const auto& candidate : result) whole_cost = std::min(whole_cost, candidate.cost);
-  if (whole_cost < sqrt_lambda * 50) return result;
+  for (int i = 0; i < candidate_count; i++) whole_cost = std::min(whole_cost, candidates[i].cost);
+  if (whole_cost < sqrt_lambda * effort.split_threshold) return;
 
   // Four 8x8s first; if even their sum cannot beat 16x16, 16x8 and 8x16 are not searched.
   float quarters_cost = 0;
@@ -220,12 +263,14 @@ vector<FrameEncoder::InterCandidate> FrameEncoder::collect_inter_candidates(int 
     for (int l = 0; l < list_count; l++) {
       if (k == 5) {
         pred[l] = best_mv[l][0];
+        starts[l].resize(2);  // the 16x16 result is a better start than the rest
         starts[l].push_back(best_mv[l][0]);
       }
       search(l, k);
     }
     quarters_cost += single_cost(k);
   }
+  if (quarters_cost > whole_cost * effort.split_gain) return;
   const bool try_halves = quarters_cost < single_cost(0);
   for (int l = 0; l < list_count && try_halves; l++) {
     starts[l].assign(&best_mv[l][5], &best_mv[l][9]);
@@ -240,11 +285,13 @@ vector<FrameEncoder::InterCandidate> FrameEncoder::collect_inter_candidates(int 
     if (list_count == 2) {
       ref = best_cost[1][k] < best_cost[0][k];
       const Mv mv0 = best_mv[0][k], mv1 = best_mv[1][k];
-      const u8* p0 = refs[0]->predicted(px + b.x, py + b.y, mv0.x, mv0.y);
-      const u8* p1 = refs[1]->predicted(px + b.x, py + b.y, mv1.x, mv1.y);
-      const int stride0 = refs[0]->quarter_stride, stride1 = refs[1]->quarter_stride;
-      alignas(16) u8 average[256];
-      average16(average, p0, stride0, p1, stride1, b.w, b.h);
+      alignas(16) u8 average[256], second[256];
+      const Picture::Samples s0 = refs[0]->predicted(px + b.x, py + b.y, mv0.x, mv0.y);
+      const Picture::Samples s1 = refs[1]->predicted(px + b.x, py + b.y, mv1.x, mv1.y);
+      const int S = refs[0]->search_stride;
+      average16(average, s0.a, S, s0.b ? s0.b : s0.a, S, b.w, b.h);
+      average16(second, s1.a, S, s1.b ? s1.b : s1.a, S, b.w, b.h);
+      average16(average, average, 16, second, 16, b.w, b.h);
       float bi_cost = satd(src + b.y * W + b.x, W, average, 16, b.w, b.h) + sqrt_lambda * 8 +
                       motion_cycle_cost(mv0, b.w, b.h) + motion_cycle_cost(mv1, b.w, b.h);
       if (bi_cost < best_cost[ref][k]) ref = REF_BI;
@@ -252,37 +299,23 @@ vector<FrameEncoder::InterCandidate> FrameEncoder::collect_inter_candidates(int 
     return make_motion(ref, k);
   };
   if (try_halves) {
-    MbChoice mb;
-    mb.partition = 1;
-    mb.motion[0] = mb.motion[1] = pick(1);
-    mb.motion[2] = mb.motion[3] = pick(2);
-    if (!same_motion(mb.motion[0], mb.motion[2])) add(mb);
+    const MotionInfo top = pick(1), bottom = pick(2), left = pick(3), right = pick(4);
+    if (!same_motion(top, bottom)) add(1, {top, top, bottom, bottom});
+    if (!same_motion(left, right)) add(2, {left, right, left, right});
   }
-  if (try_halves) {
-    MbChoice mb;
-    mb.partition = 2;
-    mb.motion[0] = mb.motion[2] = pick(3);
-    mb.motion[1] = mb.motion[3] = pick(4);
-    if (!same_motion(mb.motion[0], mb.motion[1])) add(mb);
-  }
-  {
-    MbChoice mb;
-    mb.partition = 3;
-    for (int i = 0; i < 4; i++) mb.motion[i] = pick(5 + i);
-    add(mb);
-  }
-  return result;
+  add(3, {pick(5), pick(6), pick(7), pick(8)});
 }
 
 // Bidirectional 16x16: keep one vector fixed and refine the other, in turn.
 MotionInfo FrameEncoder::refine_bidirectional(MotionInfo motion, int px, int py, const MotionInfo* m) {
   Mv pred[2];
   for (int l = 0; l < 2; l++) mv_pred(m, mi_stride, 0, 0, 2, l, pred[l].x, pred[l].y);
-  for (int iteration = 0; iteration < 4; iteration++) {
+  for (int iteration = 0; iteration < effort.bi_rounds; iteration++) {
     const int l = iteration & 1, o = 1 - l;
     alignas(16) u8 other[256];
-    const u8* p = refs[o]->predicted(px, py, motion.mv[o][0], motion.mv[o][1]);
-    for (int y = 0; y < 16; y++) memcpy(other + y * 16, p + y * refs[o]->quarter_stride, 16);
+    const Picture::Samples s = refs[o]->predicted(px, py, motion.mv[o][0], motion.mv[o][1]);
+    const int S = refs[o]->search_stride;
+    average16(other, s.a, S, s.b ? s.b : s.a, S, 16, 16);
 
     Mv best = {motion.mv[l][0], motion.mv[l][1]};
     bi_cache.clear();

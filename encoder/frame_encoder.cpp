@@ -2,6 +2,16 @@
 
 #include "metrics.h"
 
+const Effort EFFORT[4] = {
+  {.intra_modes = 4},  // I
+  {.fully_coded = 4, .candidate_range = 1.25f, .precise_starts = 9, .subpel_rounds = 2, .bi_rounds = 4,
+   .split_threshold = 50, .split_gain = INFINITE_COST, .intra_modes = 4, .intra_threshold = 12},  // P
+  {.fully_coded = 3, .candidate_range = 1.12f, .precise_starts = 1, .subpel_rounds = 2, .bi_rounds = 4,
+   .split_threshold = 120, .split_gain = 1, .intra_modes = 2, .intra_threshold = 12},  // B
+  {.fully_coded = 3, .candidate_range = 1.12f, .precise_starts = 1, .subpel_rounds = 1, .bi_rounds = 2,
+   .split_threshold = INFINITE_COST, .split_gain = 0, .intra_modes = 2, .intra_threshold = 60},  // B that is not a reference
+};
+
 void FrameEncoder::write_residual(const MbChoice& mb, int mx, int my) {
   rc.bit(c->tx_size[mb.intra][0], mb.tx > 0);
   if (mb.tx) rc.bit(c->tx_size[mb.intra][1], mb.tx == 2);
@@ -45,8 +55,9 @@ void FrameEncoder::write_residual(const MbChoice& mb, int mx, int my) {
 void FrameEncoder::encode_macroblock(int mx, int my) {
   MotionInfo* m = motion_at(mx, my);
   MbChoice best;
+  for (bool& valid : coef_costs_valid) valid = false;
   if (type != FRAME_I) try_inter(best, mx, my, m);
-  if (type == FRAME_I || (best.cost > lambda * 12 && estimate_intra(mx, my) < 1.3f * inter_estimate)) try_intra(best, mx, my, m);
+  if (type == FRAME_I || (best.cost > lambda * effort.intra_threshold && intra_may_win(mx, my))) try_intra(best, mx, my, m);
 
   // Bitstream
   write_header(rc, best, mx, my, m);
@@ -77,35 +88,50 @@ void FrameEncoder::encode_macroblock(int mx, int my) {
 
 // Choose filter strength (0..7) by trial: the one minimizing true SSE wins.
 PicturePtr FrameEncoder::choose_deblocking(int qp, int& best_strength, double best_sse[3]) {
-  PicturePtr best;
-  double best_total = 1e30;
-  best_strength = 0;
-  for (int strength = 0; strength < 8; strength++) {
-    PicturePtr filtered = std::make_shared<Picture>();
-    filtered->alloc(W, H);
-    filtered->pixels = recon->pixels;
-    for (int my = 0; my < codec.mbh; my++)
-      deblock_row(filtered->plane(0) + my * 16 * W, filtered->plane(1) + my * 8 * (W / 2),
-                  filtered->plane(2) + my * 8 * (W / 2), W, codec.mbw, my > 0, motion_at(0, my),
-                  mi_stride, qp, strength);
-    double plane_sse[3], total = 0;
+  // Filter and compare a part of the frame. Filtering reaches 8 rows (4 in chroma) into the MB row above.
+  PicturePtr filtered = std::make_shared<Picture>();
+  filtered->alloc(W, H);
+  auto filter_rows = [&](int first, int end, int strength, int64_t error[3]) {
     for (int p = 0; p < 3; p++) {
-      plane_sse[p] = sse(source.plane(p), source.stride(p), filtered->plane(p), filtered->stride(p),
-                         p ? W / 2 : W, p ? H / 2 : H);
-      total += plane_sse[p];
+      const int n = p ? 8 : 16, stride = recon->stride(p), from = std::max(0, first * n - n / 2) * stride;
+      memcpy(filtered->plane(p) + from, recon->plane(p) + from, end * n * stride - from);
     }
-    if (total < best_total) {
-      best_total = total;
-      best_strength = strength;
-      best = filtered;
-      for (int p = 0; p < 3; p++) best_sse[p] = plane_sse[p];
+    for (int my = first; my < end && strength; my++)
+      deblock_row(filtered->plane(0) + my * 16 * W, filtered->plane(1) + my * 8 * (W / 2),
+                  filtered->plane(2) + my * 8 * (W / 2), W, codec.mbw, my > 0, motion_at(0, my), mi_stride, qp, strength);
+    for (int p = 0; p < 3; p++) {
+      const int n = p ? 8 : 16, stride = recon->stride(p);
+      error[p] += sse(source.plane(p) + first * n * stride, stride, filtered->plane(p) + first * n * stride, stride,
+                      stride, (end - first) * n);
     }
-  }
-  return best;
+  };
+  int64_t errors[8];
+  for (int64_t& e : errors) e = -1;
+  auto error_at = [&](int strength) -> int64_t {
+    if (strength < 0 || strength > 7) return INT64_MAX;
+    if (errors[strength] < 0) {
+      int64_t error[3] = {0};
+      for (int my = codec.mbh > 1; my < codec.mbh; my += 2)  // every other row tells enough
+        filter_rows(my, my + 1, strength, error);
+      errors[strength] = error[0] + error[1] + error[2];
+    }
+    return errors[strength];
+  };
+  // The error has a single minimum over strength: walk downhill from the previous frame's choice.
+  int strength = codec.deblock_strength[type];
+  while (error_at(strength - 1) <= error_at(strength)) strength--;
+  while (error_at(strength + 1) < error_at(strength)) strength++;
+  codec.deblock_strength[type] = best_strength = strength;
+
+  int64_t error[3] = {0};
+  filter_rows(0, codec.mbh, strength, error);
+  for (int p = 0; p < 3; p++) best_sse[p] = error[p];
+  return filtered;
 }
 
 EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, int store, int disp) {
   type = frame_type;
+  effort = EFFORT[type];
   qstep = QSTEP[qp];
   step = qstep / 16.f;
   const float type_scale = type == FRAME_B_NONREF ? opt.lambda_b_nonref : type == FRAME_B ? opt.lambda_b : 1.f;
@@ -141,7 +167,7 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   int deblock;
   PicturePtr final_picture = choose_deblocking(qp, deblock, frame.sse);
   if (type != FRAME_B_NONREF) {
-    final_picture->build_quarter_planes();
+    final_picture->build_search_planes();
     final_picture->build_low_res();
   }
   codec.slots[store] = final_picture;

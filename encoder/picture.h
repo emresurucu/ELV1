@@ -2,80 +2,60 @@
 #pragma once
 #include "common.h"
 
-static int clamp_index(int v, int size) { return std::min(std::max(v, 0), size - 1); }
+// A byte array that is not cleared when allocated: everything in a picture is written before it is read, and
+// clearing whole planes costs as much memory traffic as filling them.
+class Plane {
+ public:
+  void resize(size_t size) {
+    if (size > size_) bytes_.reset(new u8[size]);
+    size_ = std::max(size, size_);
+  }
+  u8* data() { return bytes_.get(); }
+  const u8* data() const { return bytes_.get(); }
+  u8& operator[](size_t i) { return bytes_[i]; }
+  const u8& operator[](size_t i) const { return bytes_[i]; }
+
+ private:
+  std::unique_ptr<u8[]> bytes_;
+  size_t size_ = 0;
+};
 
 struct Picture {
-  enum { PAD = 48 };  // padding on each side of the quarter-pel planes
+  enum { PAD = 48 };  // padding on each side of the search planes
 
   int W, H;
-  vector<u8> pixels;       // consecutive Y, U, V
-  vector<u8> quarter[16];  // [fy * 4 + fx] planes for motion search, padded
-  int quarter_stride;
-  vector<u8> low;          // 1/4 resolution luma
+  Plane pixels;  // consecutive Y, U, V
+  Plane low;    // 1/4 resolution luma
+
+  // Padded luma at each horizontal quarter position [fx], without [0] and with [1] the vertical half-pel
+  // filter on top. The vertical quarter positions are the rounded average of the two, as in elv.h.
+  Plane search[4][2];
+  int search_stride = 0;
 
   void alloc(int w, int h) {
     W = w;
     H = h;
-    pixels.assign(w * h * 3 / 2 + 64, 0);
+    pixels.resize(w * h * 3 / 2 + 64);
   }
   u8* plane(int p) { return pixels.data() + (p == 0 ? 0 : p == 1 ? W * H : W * H * 5 / 4); }
   const u8* plane(int p) const { return const_cast<Picture*>(this)->plane(p); }
   int stride(int p) const { return p ? W / 2 : W; }
 
-  void build_low_res() {
-    low.resize(W / 4 * (H / 4));
-    for (int y = 0; y < H / 4; y++)
-      for (int x = 0; x < W / 4; x++) {
-        int sum = 8;
-        for (int j = 0; j < 4; j++)
-          for (int i = 0; i < 4; i++) sum += pixels[(y * 4 + j) * W + x * 4 + i];
-        low[y * (W / 4) + x] = sum >> 4;
-      }
-  }
+  void build_low_res();
+  void build_search_planes();
 
-  // Single-pixel form of the luma filter in elv.h; q = quarter position (1..3)
-  static u8 interpolate(int q, int a, int b, int c, int d, int e, int f) {
-    int half = (a - 5 * b + 20 * c + 20 * d - 5 * e + f + 16) >> 5;
-    half = half < 0 ? 0 : half > 255 ? 255 : half;
-    return u8(q == 2 ? half : q == 1 ? (half + c + 1) >> 1 : (half + d + 1) >> 1);
-  }
-
-  void build_quarter_planes() {
-    const int S = quarter_stride = W + 2 * PAD;
-    const int rows = H + 2 * PAD;
-    for (auto& q : quarter) q.assign(S * rows, 0);
-
-    // Full-pel plane: copy with replicated edges
-    u8* full = quarter[0].data();
-    for (int y = 0; y < rows; y++) {
-      const u8* src = pixels.data() + clamp_index(y - PAD, H) * W;
-      u8* dst = full + y * S;
-      memset(dst, src[0], PAD);
-      memcpy(dst + PAD, src, W);
-      memset(dst + PAD + W, src[W - 1], PAD);
-    }
-    // Horizontal quarters, then vertical quarters from each of them
-    for (int q = 1; q < 4; q++)
-      for (int y = 0; y < rows; y++) {
-        const u8* a = full + y * S;
-        u8* dst = quarter[q].data() + y * S;
-        for (int x = 2; x < S - 3; x++)
-          dst[x] = interpolate(q, a[x - 2], a[x - 1], a[x], a[x + 1], a[x + 2], a[x + 3]);
-      }
-    for (int fx = 0; fx < 4; fx++)
-      for (int q = 1; q < 4; q++)
-        for (int y = 2; y < rows - 3; y++) {
-          const u8* a = quarter[fx].data() + y * S;
-          u8* dst = quarter[q * 4 + fx].data() + y * S;
-          for (int x = 0; x < S; x++)
-            dst[x] = interpolate(q, a[x - 2 * S], a[x - S], a[x], a[x + S], a[x + 2 * S], a[x + 3 * S]);
-        }
-  }
-
-  // Prediction of block (x, y) displaced by quarter-pel (mvx, mvy); its stride is quarter_stride
-  const u8* predicted(int x, int y, int mvx, int mvy) const {
-    return quarter[(mvy & 3) * 4 + (mvx & 3)].data() + (y + PAD + (mvy >> 2)) * quarter_stride + x +
-           PAD + (mvx >> 2);
+  // Luma prediction of the block at (x, y) displaced by the quarter-pel vector: a, or the rounded average
+  // of a and b if b is not null. Their stride is search_stride.
+  struct Samples {
+    const u8 *a, *b;
+  };
+  Samples predicted(int x, int y, int mvx, int mvy) const {
+    const int fx = mvx & 3, fy = mvy & 3;
+    const ptrdiff_t at = ptrdiff_t(y + PAD + (mvy >> 2)) * search_stride + x + PAD + (mvx >> 2);
+    const u8 *plain = search[fx][0].data() + at, *half = search[fx][1].data() + at;
+    if (fy == 0) return {plain, nullptr};
+    if (fy == 2) return {half, nullptr};
+    return {half, fy == 1 ? plain : plain + search_stride};
   }
 };
 typedef std::shared_ptr<Picture> PicturePtr;

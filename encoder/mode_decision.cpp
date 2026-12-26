@@ -6,11 +6,13 @@
 // Quantize one transform block and compare with leaving it empty.
 FrameEncoder::BlockResult FrameEncoder::code_block(const u8* src, int src_stride, const u8* pred, int pred_stride, int log2n,
                        int cls, BitModel& cbf, int16_t* levels) {
-  float coefs[256];
-  forward_dct(src, src_stride, pred, pred_stride, log2n, coefs);
+  alignas(16) int16_t diff[256], coefs[256];
+  const float energy = residual_energy(src, src_stride, pred, pred_stride, log2n, diff);
+  const float threshold = zero_threshold(step, lambda) * step;
+  if (energy <= threshold * threshold) return {energy + lambda * bit_cost(cbf, 0), -1, energy};
+  forward_dct(diff, log2n, coefs);
   int last;
-  float energy;
-  float coded = quantize_rdo(coefs, log2n, cls, step, lambda, *c, levels, last, energy);
+  float coded = quantize_rdo(coefs, log2n, step, lambda, energy, coef_costs(cls), levels, last);
   double block_cycles = last >= 0 ? cycles_transform(levels, last, log2n) : 0;
   float empty_cost = energy + lambda * bit_cost(cbf, 0);
   float coded_cost = coded + lambda * bit_cost(cbf, 1) + cycle_lambda * block_cycles;
@@ -74,26 +76,37 @@ float FrameEncoder::code_inter_luma(const MbChoice& mb, MbChoice& out, int mx, i
 
 // Inter residual: mb.Y/U/V come in as prediction, return as reconstruction. Returns cost (no header).
 // If it cannot come out cheaper than `limit`, stops early and returns INFINITE_COST.
-float FrameEncoder::code_inter_residual(MbChoice& mb, int mx, int my, float limit) {
+float FrameEncoder::code_inter_residual(MbChoice& mb, int mx, int my, float limit, int first_tx) {
   float best_cost = limit;
-  MbChoice best = mb;
-  for (int tx = 0; tx < 3; tx++) {
-    MbChoice trial;
+  MbChoice trials[2];
+  int kept = 0, best_tx = -1;  // trials[kept] holds the best size so far
+  auto try_size = [&](int tx) {
+    MbChoice& trial = trials[1 - kept];
     trial.tx = tx;
     trial.clear_residual();
-    float cost = code_inter_luma(mb, trial, mx, my, best_cost);
+    const float cost = code_inter_luma(mb, trial, mx, my, best_cost);
     if (cost < best_cost) {
       best_cost = cost;
-      best.tx = tx;
-      memcpy(best.levels, trial.levels, 256 * sizeof(int16_t));
-      memcpy(best.last, trial.last, 16 * sizeof(int));
+      best_tx = tx;
+      kept = 1 - kept;
     }
-    if (tx == 0 && trial.last[0] < 0 && cost < lambda * 3) break;  // already almost perfect
-    if (tx == 1 && best.tx == 0 && cost > best_cost * 1.15f) break;             // getting more expensive as it shrinks
+    return cost;
+  };
+  if (first_tx && try_size(first_tx) >= limit) return INFINITE_COST;
+  float cost = try_size(0);
+  if (first_tx == 0 && cost >= limit && limit < INFINITE_COST) return INFINITE_COST;
+  // 16x16 already almost perfect: smaller sizes are not tried
+  if (first_tx != 0 || !(best_tx == 0 && trials[kept].last[0] < 0 && cost < lambda * 3)) {
+    if (first_tx != 1) cost = try_size(1);
+    // no 4x4 if the cost grows as the transform shrinks
+    if (first_tx != 2 && !(best_tx == 0 && cost > best_cost)) try_size(2);
   }
+  if (best_tx < 0) return INFINITE_COST;
 
-  if (best_cost >= limit) return INFINITE_COST;
-
+  mb.tx = best_tx;
+  memcpy(mb.levels, trials[kept].levels, 256 * sizeof(int16_t));
+  memcpy(mb.last, trials[kept].last, 16 * sizeof(int));
+  MbChoice& best = mb;
   bool any = false;
   const int log2n = 4 - best.tx, n = 1 << log2n;
   for (int k = 0; k < (1 << (2 * best.tx)); k++) {
@@ -102,9 +115,7 @@ float FrameEncoder::code_inter_residual(MbChoice& mb, int mx, int my, float limi
     reconstruct_block(best.levels + k * n * n, best.last[k], log2n, qstep,
                       best.Y + pos.y * 16 + pos.x, 16);
   }
-  best_cost += code_chroma(best, mx, my, any);
-  mb = best;
-  return best_cost;
+  return best_cost + code_chroma(best, mx, my, any);
 }
 
 // ---- Intra ---------------------------------------------------------------------------------------
@@ -124,11 +135,11 @@ float FrameEncoder::code_intra_block(MbChoice& mb, int k, int mx, int my) {
 
   // Rank all modes by SATD...
   const int left = mode_left_of(x4, y4), above = mode_above(x4, y4);
-  auto mode_bits = [&](int mode) {
-    BitEstimator e;
-    write_intra_mode(e, *c, left, above, mode);
-    return e.bits;
-  };
+  float mode_bits[NMODE];
+  for (int mode = 0; mode < NMODE; mode++) mode_bits[mode] = mode_tree_bits[mode];
+  const int second = above != left ? above : left == MODE_DC ? MODE_PLANAR : MODE_DC;  // as in write_intra_mode
+  mode_bits[left] = predicted_mode_bits[0];
+  mode_bits[second] = predicted_mode_bits[1];
   struct Candidate {
     float cost;
     int mode;
@@ -138,7 +149,7 @@ float FrameEncoder::code_intra_block(MbChoice& mb, int k, int mx, int my) {
     const u8* pred = predictions[mode];
     intra_predict(edge, mode, n, log2n, predictions[mode], 16);
     int distortion = n == 4 ? satd4x4(src, W, pred, 16) : satd(src, W, pred, 16, n, n);
-    candidates[mode] = {distortion + sqrt_lambda * mode_bits(mode), mode};
+    candidates[mode] = {distortion + sqrt_lambda * mode_bits[mode], mode};
   }
   std::sort(candidates, candidates + NMODE,
             [](const Candidate& a, const Candidate& b) { return a.cost < b.cost; });
@@ -147,12 +158,12 @@ float FrameEncoder::code_intra_block(MbChoice& mb, int k, int mx, int my) {
   float best_cost = INFINITE_COST;
   int best_last = -1, best_mode = 0;
   int16_t best_levels[256];
-  for (int t = 0; t < (tx == 2 ? 3 : 4); t++) {
+  for (int t = 0; t < std::min(effort.intra_modes, tx == 2 ? 3 : 4); t++) {
     const int mode = candidates[t].mode;
     int16_t levels[256];
     BlockResult r = code_block(src, W, predictions[mode], 16, log2n, cls,
                                c->cbf_luma[tx == 2 ? 3 : tx], levels);
-    float cost = r.cost + lambda * mode_bits(mode);
+    float cost = r.cost + lambda * mode_bits[mode];
     if (cost < best_cost) {
       best_cost = cost;
       best_last = r.last;
@@ -172,11 +183,13 @@ float FrameEncoder::code_intra_block(MbChoice& mb, int k, int mx, int my) {
   return best_cost;
 }
 
-// Preliminary SATD-scale intra cost: 8x8 prediction from the source's own neighbors, no mode bits
-float FrameEncoder::estimate_intra(int mx, int my) {
+// Could intra beat the best inter candidate? Compares preliminary SATD-scale costs; the intra one uses 8x8
+// blocks predicted from the source's own neighbors, plus a margin for the mode bits.
+bool FrameEncoder::intra_may_win(int mx, int my) {
+  const float limit = 1.1f * inter_estimate - 20 * sqrt_lambda;
   const u8* src = source_at(0, mx, my);
   float total = 0;
-  for (int k = 0; k < 4; k++) {
+  for (int k = 0; k < 4 && total < limit; k++) {
     const int x = k & 1, y = k >> 1;
     const u8* block = src + y * 8 * W + x * 8;
     const bool has_top = my > 0 || y, right_mb_ready = my > 0 && mx + 1 < codec.mbw;
@@ -191,7 +204,7 @@ float FrameEncoder::estimate_intra(int mx, int my) {
     }
     total += best;
   }
-  return total;
+  return total < limit;
 }
 
 // Try coding the MB as intra; if cheaper than `best`, replace it.
@@ -201,9 +214,17 @@ void FrameEncoder::try_intra(MbChoice& best, int mx, int my, MotionInfo* m) {
   u8 saved_modes[16];
   for (int i = 0; i < 16; i++) saved_modes[i] = mode_grid[(my * 4 + i / 4) * (W / 4) + mx * 4 + i % 4];
 
+  for (int mode = 0; mode < NMODE; mode++) {
+    BitEstimator e;
+    e.bit(c->mode_predicted[0], 0);
+    write_tree(e, c->mode_tree, 4, mode);
+    mode_tree_bits[mode] = e.bits;
+  }
+  for (int i = 0; i < 2; i++) predicted_mode_bits[i] = bit_cost(c->mode_predicted[0], 1) + bit_cost(c->mode_predicted[1], i);
+
   // Luma: the cheapest of the three transform sizes
   MbChoice luma;
-  float luma_cost = INFINITE_COST;
+  float luma_cost = best.cost;  // more than that for luma alone is of no use
   for (int tx = 0; tx < 3; tx++) {
     MbChoice trial;
     trial.intra = true;
@@ -217,13 +238,17 @@ void FrameEncoder::try_intra(MbChoice& best, int mx, int my, MotionInfo* m) {
       cost += code_intra_block(trial, k, mx, my);
       if (tx == 2 && (k & 3) == 0) cost += lambda * 0.3f;  // shared cbf bit of four 4x4s, approximate
     }
+    const float previous = luma_cost;
     if (cost < luma_cost) {
       luma_cost = cost;
       luma = trial;
       for (int y = 0; y < 16; y++) memcpy(luma.Y + y * 16, recon_y + y * W, 16);
     }
     for (int i = 0; i < 16; i++) mode_grid[(my * 4 + i / 4) * (W / 4) + mx * 4 + i % 4] = saved_modes[i];
+    if (tx == 1 && cost > previous) break;
   }
+
+  if (!luma.intra) return;
 
   // Chroma: one mode shared by both planes
   bool any = false;
@@ -266,50 +291,82 @@ void FrameEncoder::try_intra(MbChoice& best, int mx, int my, MotionInfo* m) {
 
 // ---- Inter ---------------------------------------------------------------------------------------
 
-// Bit cost of the header. write_header may modify the grid, so the previous state is restored.
-float FrameEncoder::header_bits(const MbChoice& mb, int mx, int my, MotionInfo* m) {
-  MotionInfo saved[4] = {m[0], m[1], m[mi_stride], m[mi_stride + 1]};
-  BitEstimator e;
-  write_header(e, mb, mx, my, m);
-  m[0] = saved[0];
-  m[1] = saved[1];
-  m[mi_stride] = saved[2];
-  m[mi_stride + 1] = saved[3];
-  return e.bits;
+// Would every coefficient of the 16x16 luma and 8x8 chroma transforms be quantized to zero?
+bool FrameEncoder::residual_vanishes(const MbChoice& mb, int mx, int my) {
+  const float threshold = zero_threshold(step, lambda) * step;
+  auto vanishes = [&](const u8* src, int src_stride, const u8* pred, int log2n) {
+    alignas(16) int16_t diff[256], coefs[256];
+    if (residual_energy(src, src_stride, pred, 1 << log2n, log2n, diff) <= threshold * threshold) return true;
+    forward_dct(diff, log2n, coefs);
+    int largest = 0;
+    for (int i = 0; i < 1 << (2 * log2n); i++) largest = std::max<int>(largest, abs(coefs[i]));
+    return largest <= threshold * (1 << COEF_BITS);
+  };
+  return vanishes(source_at(0, mx, my), W, mb.Y, 4) && vanishes(source_at(1, mx, my), W / 2, mb.U, 3) &&
+         vanishes(source_at(2, mx, my), W / 2, mb.V, 3);
 }
 
 void FrameEncoder::try_inter(MbChoice& best, int mx, int my, MotionInfo* m) {
-  vector<InterCandidate> candidates = collect_inter_candidates(mx, my, m);
-  std::sort(candidates.begin(), candidates.end(),
-            [](const InterCandidate& a, const InterCandidate& b) { return a.cost < b.cost; });
+  int order[sizeof candidates / sizeof *candidates];
+  auto sort_candidates = [&] {
+    for (int i = 0; i < candidate_count; i++) order[i] = i;
+    std::sort(order, order + candidate_count, [&](int a, int b) { return candidates[a].cost < candidates[b].cost; });
+  };
+  auto make_choice = [&](const InterCandidate& candidate) {
+    MbChoice mb;
+    mb.merge = candidate.merge;
+    mb.merge_index = candidate.merge_index;
+    mb.partition = candidate.partition;
+    memcpy(mb.motion, candidate.motion, sizeof mb.motion);
+    memcpy(mb.Y, candidate.luma, 256);
+    predict_chroma(mb.motion, mx, my, mb.U, mb.V);
+    mb.clear_residual();
+    return mb;
+  };
+  auto cost_of_skip = [&](MbChoice& mb, double prediction_cycles) {
+    mb.skip = true;
+    const float bits = header_bits(mb, mx, my, m);
+    return sse(source_at(0, mx, my), W, mb.Y, 16, 16, 16) + sse(source_at(1, mx, my), W / 2, mb.U, 8, 8, 8) +
+           sse(source_at(2, mx, my), W / 2, mb.V, 8, 8, 8) + lambda * bits + cycle_lambda * prediction_cycles;
+  };
 
-  // Fully code the 4 candidates with the best preliminary cost; skip is tried for all merge candidates.
-  inter_estimate = candidates[0].cost;
-  const float limit = candidates[0].cost * 1.25f + sqrt_lambda * 4;
+  // If the best merge candidate leaves nothing worth coding, take it without searching for motion.
+  candidate_count = 0;
+  collect_merge_candidates(mx, my, m);
+  sort_candidates();
+  const InterCandidate& merge = candidates[order[0]];
+  inter_estimate = merge.cost;
+  if (merge.satd < sqrt_lambda * 100) {
+    MbChoice mb = make_choice(merge);
+    if (residual_vanishes(mb, mx, my)) {
+      mb.cost = cost_of_skip(mb, merge.cycles);
+      best = mb;
+      return;
+    }
+  }
+
+  collect_searched_candidates(mx, my, m);
+  sort_candidates();
+
+  // Fully code the candidates with the best preliminary cost; merge candidates are also tried as skip.
+  inter_estimate = candidates[order[0]].cost;
+  const float limit = inter_estimate * effort.candidate_range + sqrt_lambda * 2;
   int fully_coded = 0;
-  for (auto& candidate : candidates) {
-    const bool code_fully = fully_coded < 4 && candidate.cost < limit;
-    const bool try_skip = candidate.mb.merge;
-    if (!code_fully && !try_skip) continue;
-    const double pred_cycles = cycles_prediction(candidate.mb.motion);
-    if (try_skip) {
-      MbChoice mb = candidate.mb;
-      mb.skip = true;
-      float bits = header_bits(mb, mx, my, m);
-      mb.cost = sse(source_at(0, mx, my), W, mb.Y, 16, 16, 16) +
-                sse(source_at(1, mx, my), W / 2, mb.U, 8, 8, 8) +
-                sse(source_at(2, mx, my), W / 2, mb.V, 8, 8, 8) + lambda * bits +
-                cycle_lambda * pred_cycles;
-      mb.clear_residual();
+  for (int i = 0; i < candidate_count; i++) {
+    const InterCandidate& candidate = candidates[order[i]];
+    const bool code_fully = fully_coded < effort.fully_coded && candidate.cost < limit;
+    if (!code_fully && !candidate.merge) continue;
+    MbChoice mb = make_choice(candidate);
+    if (candidate.merge) {
+      mb.cost = cost_of_skip(mb, candidate.cycles);
       if (mb.cost < best.cost) best = mb;
       if (best.skip && best.cost < lambda * 16) break;  // coding a residual cannot beat this
+      mb.skip = false;
     }
     if (code_fully) {
       fully_coded++;
-      MbChoice mb = candidate.mb;
-      float bits = header_bits(mb, mx, my, m);
-      const float fixed_cost = lambda * bits + cycle_lambda * pred_cycles;
-      mb.cost = fixed_cost + code_inter_residual(mb, mx, my, best.cost - fixed_cost);
+      const float fixed_cost = lambda * candidate.bits + cycle_lambda * candidate.cycles;
+      mb.cost = fixed_cost + code_inter_residual(mb, mx, my, best.cost - fixed_cost, best.skip || fully_coded == 1 ? 0 : best.tx);
       if (mb.cost < best.cost) best = mb;
     }
   }
