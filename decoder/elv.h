@@ -22,8 +22,12 @@
 #define ELV_TAB
 #endif
 #define ELV_AI static inline __attribute__((always_inline))
-#ifndef ELV_SLOW  // rarely executed paths
-#define ELV_SLOW ELV_AI
+// Stages of the decoder and rarely executed paths. If the compiler merges them into their callers, the result
+// is one huge function: its variables no longer fit in registers, its stack frame is out of reach of short
+// loads (3 instructions per spilled variable on Xtensa), and it does not fit in the instruction cache.
+#define ELV_STAGE ELV_FAST static __attribute__((noinline))
+#ifndef ELV_SLOW
+#define ELV_SLOW ELV_STAGE
 #endif
 #define ELV_LIKELY(x) __builtin_expect(!!(x), 1)
 #define ELV_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -169,6 +173,9 @@ ELV_AI int neighbor_sum(const uint8_t* a, int stride) {
   return a[1] + a[2] + a[stride] + a[stride + 1] + a[2 * stride];
 }
 
+// 4 adjacent pixels; may_alias so that byte arrays can be accessed as words.
+typedef uint32_t __attribute__((may_alias)) PixelWord;
+
 // ---- Motion information -------------------------------------------------------------------------
 
 enum RefKind {
@@ -181,8 +188,8 @@ enum RefKind {
 
 enum ResidualKind { RESIDUAL_NONE = 0, RESIDUAL_CODED = 1, RESIDUAL_TX16 = 2 };
 
-// Motion information per 8x8 block
-struct MotionInfo {
+// Motion information per 8x8 block. Word aligned: it is copied and compared often.
+struct __attribute__((aligned(4))) MotionInfo {
   int16_t mv[2][2];  // [reference list][0 = x, 1 = y]
   int8_t ref;        // RefKind
   uint8_t residual;  // ResidualKind; used by the deblocking filter
@@ -194,8 +201,8 @@ ELV_AI int last_list(const MotionInfo& m) { return m.ref > REF_LIST0; }
 
 ELV_AI bool same_motion(const MotionInfo& a, const MotionInfo& b) {
   if (a.ref != b.ref) return false;
-  if (a.ref != REF_LIST1 && (a.mv[0][0] != b.mv[0][0] || a.mv[0][1] != b.mv[0][1])) return false;
-  if (a.ref >= REF_LIST1 && (a.mv[1][0] != b.mv[1][0] || a.mv[1][1] != b.mv[1][1])) return false;
+  if (a.ref != REF_LIST1 && *(const PixelWord*)a.mv[0] != *(const PixelWord*)b.mv[0]) return false;
+  if (a.ref >= REF_LIST1 && *(const PixelWord*)a.mv[1] != *(const PixelWord*)b.mv[1]) return false;
   return true;
 }
 
@@ -215,9 +222,6 @@ ELV_AI int clip_u8(int v) {
 }
 ELV_AI int abs_int(int v) { return v < 0 ? -v : v; }
 ELV_AI int clamp_symmetric(int v, int limit) { return v < -limit ? -limit : v > limit ? limit : v; }
-
-// 4 adjacent pixels; may_alias so that byte arrays can be accessed as words.
-typedef uint32_t __attribute__((may_alias)) PixelWord;
 
 ELV_AI uint32_t splat4(uint32_t byte) { return byte * 0x01010101u; }
 
@@ -388,6 +392,8 @@ void elv_pie_fetch16(void* dst, const void* src, int src_stride, int h, const vo
 // Plain copy from an unaligned source to an aligned destination
 void elv_pie_copy16(void* dst, const void* src, int src_stride, int dst_stride, int h);
 void elv_pie_copy8(void* dst, const void* src, int src_stride, int dst_stride, int h);
+// The same for 32 pixels, both sides aligned
+void elv_pie_copy32a(void* dst, const void* src, int src_stride, int dst_stride, int h);
 // Horizontal luma filter, intermediate -> intermediate; h1/h2/h3 = quarter position
 void elv_pie_h1(void* dst, const void* src, int h, const void* k);
 void elv_pie_h2(void* dst, const void* src, int h, const void* k);
@@ -462,6 +468,19 @@ struct Scratch {
 #endif
 };
 
+// The part of fetch() for windows that reach outside the frame
+ELV_SLOW void fetch_outside(const uint8_t* ref, int W, int H, int x, int y, int w, int h, uint8_t* out, int stride) {
+  for (int i = 0; i < h; i++, out += stride) {
+    int src_y = y + i;
+    src_y = src_y < 0 ? 0 : src_y >= H ? H - 1 : src_y;
+    const uint8_t* row = ref + src_y * W;
+    for (int k = 0; k < w; k++) {
+      int src_x = x + k;
+      out[k] = row[src_x < 0 ? 0 : src_x >= W ? W - 1 : src_x];
+    }
+  }
+}
+
 // Fetch a w x h window from the reference (PSRAM), word aligned. Pixels outside the frame are
 // copied from the nearest edge pixel. dst_stride is in words.
 ELV_FAST static void fetch(const uint8_t* ref, int W, int H, int x, int y, int w, int h,
@@ -501,17 +520,7 @@ ELV_FAST static void fetch(const uint8_t* ref, int W, int H, int x, int y, int w
     }
     return;
   }
-
-  for (int i = 0; i < h; i++, dst += dst_stride) {
-    int src_y = y + i;
-    src_y = src_y < 0 ? 0 : src_y >= H ? H - 1 : src_y;
-    const uint8_t* row = ref + src_y * W;
-    uint8_t* out = (uint8_t*)dst;
-    for (int k = 0; k < w; k++) {
-      int src_x = x + k;
-      out[k] = row[src_x < 0 ? 0 : src_x >= W ? W - 1 : src_x];
-    }
-  }
+  fetch_outside(ref, W, H, x, y, w, h, (uint8_t*)dst, dst_stride * 4);
 }
 
 #ifdef ELV_PIE
@@ -730,6 +739,62 @@ ELV_FAST static void predict_part(const RefPic* refs, int W, int H, const Motion
       mc_chroma(ref.plane[c], W / 2, H / 2, x / 2, y / 2, mvx, mvy, w / 2, h / 2,
                 i ? scratch.second : dst, i ? 4 : c_stride, scratch);
       if (i) average_into(scratch.second, 4, dst, c_stride, w / 2, h / 2);
+    }
+  }
+}
+
+// Copy a full-pel block of any width that is a multiple of 8 (16 rows of luma or 8 of chroma).
+ELV_FAST static void copy_wide(const uint8_t* ref, int W, int H, int x, int y, int w, int h, uint8_t* dst,
+                               int dst_stride) {
+#ifdef ELV_PIE
+  if (window_inside(W, H, x, y, w, h)) {
+    const uint8_t* src = ref + y * W + x;
+    if ((intptr_t)dst & 15) {  // SIMD stores need aligned addresses; chroma of an odd MB is only 8-byte aligned
+      elv_pie_copy8(dst, src, W, dst_stride, h);
+      dst += 8, src += 8, w -= 8;
+    }
+    if (!((intptr_t)src & 15))
+      for (; w >= 32; w -= 32, dst += 32, src += 32) elv_pie_copy32a(dst, src, W, dst_stride, h);
+    for (; w >= 16; w -= 16, dst += 16, src += 16) elv_pie_copy16(dst, src, W, dst_stride, h);
+    if (w) elv_pie_copy8(dst, src, W, dst_stride, h);
+    return;
+  }
+#endif
+  fetch(ref, W, H, x, y, w, h, (PixelWord*)dst, dst_stride >> 2);
+}
+
+// Predict `count` adjacent 16x16 MBs with the same motion. Same result as predict_part for each, but the
+// setup is done once and full-pel references are copied in one piece. Strides are in bytes.
+ELV_STAGE void predict_run(const RefPic* refs, int W, int H, const MotionInfo& motion, int x, int y, int count,
+                                 uint8_t* Y, int y_stride, uint8_t* U, uint8_t* V, int c_stride, Scratch& scratch) {
+  const int first = first_list(motion), last = last_list(motion);
+  for (int list = first; list <= last; list++) {
+    const int mvx = motion.mv[list][0], mvy = motion.mv[list][1];
+    const bool average = list > first;
+    PixelWord* const second = scratch.second;
+    if (!average && !((mvx | mvy) & 3)) {
+      copy_wide(refs[list].plane[0], W, H, x + (mvx >> 2), y + (mvy >> 2), count * 16, 16, Y, y_stride);
+    } else {
+      for (int i = 0; i < count; i++) {
+        PixelWord* dst = (PixelWord*)(Y + i * 16);
+        mc_luma(refs[list].plane[0], W, H, x + i * 16, y, mvx, mvy, 16, 16, average ? second : dst,
+                average ? 4 : y_stride >> 2, scratch);
+        if (average) average_into(second, 4, dst, y_stride >> 2, 16, 16);
+      }
+    }
+    for (int c = 1; c < 3; c++) {
+      const uint8_t* ref = refs[list].plane[c];
+      uint8_t* plane = c == 1 ? U : V;
+      if (!average && !((mvx | mvy) & 7)) {
+        copy_wide(ref, W / 2, H / 2, x / 2 + (mvx >> 3), y / 2 + (mvy >> 3), count * 8, 8, plane, c_stride);
+        continue;
+      }
+      for (int i = 0; i < count; i++) {
+        PixelWord* dst = (PixelWord*)(plane + i * 8);
+        mc_chroma(ref, W / 2, H / 2, x / 2 + i * 8, y / 2, mvx, mvy, 8, 8, average ? second : dst,
+                  average ? 4 : c_stride >> 2, scratch);
+        if (average) average_into(second, 4, dst, c_stride >> 2, 8, 8);
+      }
     }
   }
 }
@@ -1081,7 +1146,7 @@ struct Edge {
 
 // above: the row above the block, block: the block itself. Passed separately because the unfiltered
 // row above the MB row lives in another buffer.
-ELV_FAST static void load_edge(Edge& edge, const uint8_t* above, const uint8_t* block, int stride,
+ELV_STAGE void load_edge(Edge& edge, const uint8_t* above, const uint8_t* block, int stride,
                                int n, bool has_top, bool has_left, int has_top_right) {
   edge.has_top = has_top;
   edge.has_left = has_left;
@@ -1215,7 +1280,7 @@ ELV_AI void intra_angular(const Edge& edge, int direction, int n, uint8_t* dst, 
   }
 }
 
-ELV_FAST static void intra_predict(const Edge& edge, int mode, int n, int log2n, uint8_t* dst,
+ELV_STAGE void intra_predict(const Edge& edge, int mode, int n, int log2n, uint8_t* dst,
                                    int stride) {
   switch (mode) {
     case MODE_DC:          intra_dc(edge, n, log2n, dst, stride); return;
@@ -1295,8 +1360,13 @@ ELV_AI DeblockTables& deblock_simd_tables(int qp, int db, int alpha, int beta, i
 //   mi        : first 8x8 block of the row, mi_stride: 8x8 row step
 //   db        : frame filter strength, 0..7 (0 = off)
 //   uniform   : optional speedup. If uniform[mb] is true the MB has one motion and no residual, so no
-//               inner edges. uniform[MAXW/16 + mb] is the same information for the row above.
-ELV_FAST static void deblock_row(uint8_t* Y, uint8_t* U, uint8_t* V, int stride, int mbw,
+//               inner edges; 2 = also nothing to filter toward the MB on its left.
+//               uniform[MAXW/16 + mb] is the same information for the row above.
+// Many branches and few loops: -O3 only adds code here, and makes it about 10% slower.
+#ifdef __XTENSA__
+__attribute__((optimize("O2")))
+#endif
+ELV_STAGE void deblock_row(uint8_t* Y, uint8_t* U, uint8_t* V, int stride, int mbw,
                                  bool has_above, const MotionInfo* mi, int mi_stride, int qp, int db,
                                  const uint8_t* uniform = 0) {
   if (!db) return;
@@ -1351,7 +1421,7 @@ ELV_FAST static void deblock_row(uint8_t* Y, uint8_t* U, uint8_t* V, int stride,
     const bool is_uniform = uniform && uniform[mb];
     const MotionInfo* m = mi + mb * 2;
     int strength[2];
-    if (mb) {  // left boundary of the MB
+    if (mb && !(uniform && uniform[mb] == 2)) {  // left boundary of the MB
       if (is_uniform && uniform[mb - 1]) {
         strength[0] = strength[1] = edge_strength(m[-1], m[0]);
       } else {
