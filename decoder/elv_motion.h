@@ -503,6 +503,10 @@ ELV_FAST static void copy_wide(const uint8_t* ref, int W, int H, int x, int y, i
 #ifdef ELV_PIE
   if (window_inside(W, H, x, y, w, h)) {
     const uint8_t* src = ref + y * W + x;
+    if (dst_stride & 15) {  // chroma when W is not a multiple of 32: every other row is only 8-byte aligned
+      for (; w; w -= 8, dst += 8, src += 8) elv_pie_copy8(dst, src, W, dst_stride, h);
+      return;
+    }
     if ((intptr_t)dst & 15) {  // SIMD stores need aligned addresses; chroma of an odd MB is only 8-byte aligned
       elv_pie_copy8(dst, src, W, dst_stride, h);
       dst += 8, src += 8, w -= 8;

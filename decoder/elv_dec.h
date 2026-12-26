@@ -582,10 +582,12 @@ ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
 // Aligned word copy. bytes is a multiple of 4.
 ELV_FAST static void copy_words(PixelWord* dst, const PixelWord* src, int bytes) {
 #ifdef ELV_PIE
-  elv_pie_blk64(dst, src, bytes >> 6);
-  dst += bytes >> 6 << 4;
-  src += bytes >> 6 << 4;
-  bytes &= 63;
+  if (ELV_LIKELY(!(((intptr_t)dst | (intptr_t)src) & 15))) {  // chroma rows may be only 8-byte aligned
+    elv_pie_blk64(dst, src, bytes >> 6);
+    dst += bytes >> 6 << 4;
+    src += bytes >> 6 << 4;
+    bytes &= 63;
+  }
 #endif
   for (; bytes >= 16; bytes -= 16, src += 4, dst += 4) {
     dst[0] = src[0];
