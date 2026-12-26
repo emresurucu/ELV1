@@ -99,6 +99,11 @@ static double cycles_prediction(const MotionInfo* m) {
   return sum * cost_model.motion;
 }
 
+// What a 32x32 block saves for each of its two MB rows, compared with separate MBs of the same motion. Most of the
+// prediction is not cheaper: neighbors with equal motion are predicted together anyway. Instruction counts in the
+// emulator give 60 to 260, by scene; not timed on the board.
+static const double CYCLES_SAVED_BLOCK32 = CPI * 150;
+
 // Cost of one MB excluding the bitstream and per-frame constant
 template <class MbChoice>
 static double cycles_macroblock(const MbChoice& mb) {

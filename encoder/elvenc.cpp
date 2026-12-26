@@ -12,6 +12,7 @@
 //   coarse_motion   motion between source frames at 1/4 resolution
 //   motion_search   vectors and inter candidates of one MB
 //   mode_decision   residual, intra and inter decision of one MB
+//   block32         32x32 blocks: four MBs with one motion
 //   frame_encoder   one frame
 //   gop             hierarchical B, decoder queue
 //   muxer           output file

@@ -2,6 +2,7 @@
 //   frame_encoder.cpp   macroblock loop, bitstream, deblocking strength
 //   motion_search.cpp   vector search and inter candidates
 //   mode_decision.cpp   residual coding, intra and inter decision
+//   block32.cpp         32x32 blocks
 #pragma once
 #include "coarse_motion.h"
 #include "cost_model.h"
@@ -46,11 +47,22 @@ static BlockPosition block_position(int tx, int k) {
 
 struct EncodedFrame {
   int type, deblock, qp;
+  bool has_block32 = false;
   int refs[2], store;  // slots
   int disp;            // display order, from the start of the segment
   vector<u8> payload;  // without header
   double cycles = 0;   // estimated decode cost; 0 = unknown
   double sse[3] = {0};
+};
+
+// Four MBs with one motion
+struct Block32Choice {
+  int kind = BLOCK32_NONE;
+  bool merge = false;
+  int merge_index = 0;
+  MotionInfo motion;
+  MbChoice mb[4];  // residual and pixels; skip = no residual
+  float cost = INFINITE_COST;
 };
 
 // Encoder state carried between frames
@@ -99,6 +111,7 @@ struct Effort {
   float split_gain;          // ...and coded if four separate 8x8s cost less than this fraction
   int intra_modes;           // luma modes coded per block
   float intra_threshold;     // intra is considered above this cost (in bits)
+  int block32_coded;         // 32x32 candidates coded to compare their real cost
 };
 extern const Effort EFFORT[4];  // [FrameType]
 
@@ -130,6 +143,10 @@ struct FrameEncoder {
   vector<MotionInfo> motion_grid;  // per 8x8; padded with one row on top and one column each on left and right
   vector<u8> skip_grid, intra_grid;  // per MB
   vector<u8> mode_grid;              // intra mode per 4x4
+  vector<u8> block32_grid;           // Block32 per 2x2 MBs
+  vector<MbChoice> chosen;           // per MB column: choice made ahead of writing it...
+  vector<char> is_chosen;            // ...if there is one
+  vector<MbChoice> block32_lower;    // the same for the lower MBs of 32x32 blocks
   double cycles = 0;
   float inter_estimate = 0;          // preliminary SATD-scale cost of the MB's best inter candidate
 
@@ -151,6 +168,8 @@ struct FrameEncoder {
   template <class Writer, class Choice>  // Choice: MbChoice or InterCandidate
   void write_header(Writer& w, const Choice& mb, int mx, int my, MotionInfo* m);
   void write_residual(const MbChoice& mb, int mx, int my);
+  void choose_macroblock(MbChoice& best, int mx, int my);
+  void store_macroblock(const MbChoice& mb, int mx, int my);
   void encode_macroblock(int mx, int my);
   PicturePtr choose_deblocking(int qp, int& best_strength, double best_sse[3]);
 
@@ -205,6 +224,24 @@ struct FrameEncoder {
   template <class Choice>
   float header_bits(const Choice& mb, int mx, int my, MotionInfo* m);
 
+  // block32.cpp
+  struct Block32Candidate {
+    bool merge;
+    int merge_index;
+    MotionInfo motion;
+    int satd[4];  // per MB
+    float cost;   // preliminary, SATD scale
+  };
+  template <class Writer>
+  void write_block32(Writer& w, int kind, bool merge, int merge_index, const MotionInfo& motion, int mx, int my);
+  BitModel& block32_residual_model(int mx, int my);
+  Block32Candidate rate_block32(bool merge, int merge_index, const MotionInfo& motion, int mx, int my);
+  void refine_block32(Block32Candidate& candidate, int mx, int my);
+  bool code_block32_skip(Block32Choice& block, const Block32Candidate& candidate, int mx, int my);
+  void code_block32(Block32Choice& best, const Block32Candidate& candidate, int mx, int my);
+  void choose_block32(int mx, int my);
+  bool encode_block32_row(int mx, int my);
+
   // motion_search.cpp
   void predict_luma(const MotionInfo* m, int mx, int my, u8* out);
   void predict_chroma(const MotionInfo* m, int mx, int my, u8* U, u8* V);
@@ -238,10 +275,7 @@ void FrameEncoder::write_header(Writer& w, const Choice& mb, int mx, int my, Mot
 
   if (!mb.skip) w.bit(c->merge, mb.merge);
   if (mb.skip || mb.merge) {
-    for (int i = 0; i < 3; i++) {
-      w.bit(c->merge_index[i], mb.merge_index > i);
-      if (mb.merge_index <= i) break;
-    }
+    write_merge_index(w, c->merge_index, mb.merge_index);
     return;
   }
   write_partition(w, *c, mb.partition);
