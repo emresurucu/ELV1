@@ -120,7 +120,7 @@ struct Work {
 
   // Unfiltered last row of the MB row above (Y, U, V). It starts at TOP_START, so that SIMD can copy it; the
   // pixels just before and after are read too, by blocks at the frame edges.
-  enum { TOP_START = 16 };
+  static constexpr int TOP_START = 16;
   uint8_t top_rows[3][TOP_START + MAXW + 16] ELV_ALIGN16;
 
   // What one MB row and its filter need. Above the pixels, 8 luma (4 chroma) rows of the previous
