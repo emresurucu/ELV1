@@ -151,6 +151,17 @@ for quarter in (1, 2, 3):
 
 # ---- Kernels writing to dst ---------------------------------------------------------------------
 
+function("elv_pie_copy32a", "(dst, src, src_stride, dst_stride, h): 32-pixel wide copy, both 16-byte aligned", """
+    addi a4, a4, -16
+    addi a5, a5, -16
+    loopgtz a6, 1f
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.xp q1, a3, a4
+    ee.vst.128.ip q0, a2, 16
+    ee.vst.128.xp q1, a2, a5
+    1:
+""")
+
 for width in (16, 8):
     store = store_row(width, "q0", "a4")
 

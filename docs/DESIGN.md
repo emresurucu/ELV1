@@ -72,13 +72,31 @@ Measured on the board, on different scenes and versions, so the rows do not add 
 | DMA for PSRAM writes and display reads | 7.45 → 6.66 Mcycles/frame, core 0 load 79% → 52% |
 | Ten times larger μ in the encoder | 7–9% less CPU for 3% more bits |
 
-PSRAM is the bottleneck: before DMA, about 45% of the decode time was PSRAM traffic.
+PSRAM is the bottleneck: before DMA, about 45% of the decode time was PSRAM traffic. It also bounds what is left to gain.
+The bus moves at most 160 MB/s; reading and writing one 800x448 frame takes 6.7 ms of that, or 1.6 Mcycles. Even a
+decoder that computed nothing could be only about 4 times faster than the 6.66 Mcycles above.
+
+Later decoder changes: stages kept out of line (`ELV_STAGE`), skipped MBs predicted in runs, cheaper row bookkeeping.
+The compiler used to merge the decoder into one function whose stack frame was too large for short loads.
+
+| Measured | Before | After |
+|---|---|---|
+| Player on the board, 60 s sample, average | 8.54 Mcycles/frame | 7.98 |
+| Same, frames over 10 Mcycles | 186 | 133 |
+| Instructions per frame on the decoding core (emulator), quiet scene | 2.97 M | 2.42 M |
+| Same, busy scene | 3.86 M | 3.25 M |
+
+The board timings are from a build that could also decode 32x32 blocks, which the sample does not use. The encoder's
+cycle model (`cost_model.h`) still describes the older decoder: refitting it to new timings should turn the saving
+into picture quality.
 
 **Tried and dropped:** PSRAM at 120 MHz (5% faster, experimental in ESP-IDF, sensitive to temperature), prefetching
-reference blocks (slower), removing bidirectional prediction (9% more bits for 4–5% CPU), removing 8x8 partitions (no gain).
+reference blocks (slower: cache preload, and DMA into internal RAM, which took 24% longer with the bus idle and 39% with the panel running), removing bidirectional prediction (9% more bits for 4–5% CPU), removing 8x8 partitions (no gain).
 
 **Traps:** `ee.vldbc.8` does not advance its address register. SIMD stores silently ignore the low address bits.
 Raising the priority of our own DMA channel starves the panel. The panel does not accept a 25 Hz refresh reliably.
+`IRAM_ATTR` has no effect on a function that the compiler inlines into a caller in flash. After building the player, run
+`esp32s3_player/check_iram.sh`. The player's log line shows where the slowest screen buffer fill lost its time.
 
 ## Using the decoder in your own project
 `decoder/` is self-contained. Include `elv_dec.h`, add `elv_pie.S`, define `ELV_PIE`, and set `ELV_MAXW` to your widest
@@ -106,6 +124,12 @@ On the board (the expected picture hash for the sample is `11d5c25c`):
     parttool.py write_partition --partition-name=video --input ../sample/tears_of_steel_60s.elv
     parttool.py write_partition --partition-name=audio --input ../sample/tears_of_steel_60s.ela
     idf.py monitor
+
+The same firmware runs without a board in Espressif's QEMU (release 9.2.2-20261109 or later, for the SIMD instructions).
+With `-icount shift=2,sleep=off`, the cycle counter advances by a fixed amount per instruction (1 per 6.2):
+
+    qemu-system-xtensa -nographic -machine esp32s3 -m 8M -global driver=ssi_psram,property=is_octal,value=true \
+      -drive file=flash.bin,if=mtd,format=raw -icount shift=2,sleep=off
 
 The benchmark is there to check correctness and compare decoder changes. It does not use the player's DMA transfers or
 its placement of the decoder in internal RAM, so it is slower than the player: the sample takes about 10.2 Mcycles per

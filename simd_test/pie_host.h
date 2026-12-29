@@ -33,6 +33,7 @@ ELV_HOST_KERNEL(elv_pie_cv8)
   }
 ELV_HOST_COPY(elv_pie_copy16)
 ELV_HOST_COPY(elv_pie_copy8)
+ELV_HOST_COPY(elv_pie_copy32a)
 
 // (dst, src, h, k)
 #define ELV_HOST_HORIZONTAL(name)                             \
