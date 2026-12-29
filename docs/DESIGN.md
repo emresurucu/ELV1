@@ -51,27 +51,27 @@ PSRAM is the bottleneck: before DMA, about 45% of the decode time was PSRAM traf
 The bus moves at most 160 MB/s; reading and writing one 800x448 frame takes 6.7 ms of that, or 1.6 Mcycles. Even a
 decoder that computed nothing could be only about 4 times faster than the 6.66 Mcycles above.
 
-### Not yet timed on the board
-These are measured as instructions executed in Espressif's emulator, which does not model PSRAM or cache delays:
+Later decoder changes: stages kept out of line (`ELV_STAGE`), skipped MBs predicted in runs, cheaper row bookkeeping.
+The compiler used to merge the decoder into one function whose stack frame was too large for short loads.
 
-| Change | Instructions per frame, decoding core |
-|---|---|
-| Stages kept out of line (`ELV_STAGE`), skipped MBs predicted in runs, cheaper row bookkeeping | 2.97 M -> 2.42 M (quiet scene), 3.86 M -> 3.25 M (busy) |
+| Measured | Before | After |
+|---|---|---|
+| Player on the board, 60 s sample, average | 8.54 Mcycles/frame | 7.98 |
+| Same, frames over 10 Mcycles | 186 | 133 |
+| Instructions per frame on the decoding core (emulator), quiet scene | 2.97 M | 2.42 M |
+| Same, busy scene | 3.86 M | 3.25 M |
 
-The compiler used to merge the decoder into one function whose stack frame was too large for short loads. The code in
-internal RAM is also 9 KB smaller. The encoder's cycle model (`cost_model.h`) still describes the older decoder: it is on
-the safe side, and refitting it to new timings should turn the saving into picture quality.
+The board timings are from a build that could also decode 32x32 blocks, which the sample does not use. The encoder's
+cycle model (`cost_model.h`) still describes the older decoder: refitting it to new timings should turn the saving
+into picture quality.
 
 **Tried and dropped:** PSRAM at 120 MHz (5% faster, experimental in ESP-IDF, sensitive to temperature), prefetching
-reference blocks (slower), removing bidirectional prediction (9% more bits for 4–5% CPU), removing 8x8 partitions (no gain).
+reference blocks (slower: cache preload, and DMA into internal RAM, which took 24% longer with the bus idle and 39% with the panel running), removing bidirectional prediction (9% more bits for 4–5% CPU), removing 8x8 partitions (no gain).
 
 **Traps:** `ee.vldbc.8` does not advance its address register. SIMD stores silently ignore the low address bits.
 Raising the priority of our own DMA channel starves the panel. The panel does not accept a 25 Hz refresh reliably.
-
-**Larger blocks, looked at but not built:** in the 720 test frames, 33% of the picture lies in aligned 32x32 blocks that are
-skipped with identical motion, and 12% in 64x64 ones. Skipped macroblocks take only 6% of the bits and are already predicted in
-runs of 3.6 on average, and larger blocks do not reduce PSRAM traffic. 32x32 skip and merge might save 3-15% (an estimate,
-not a measurement); 64x64 does not look worth its cost.
+`IRAM_ATTR` has no effect on a function that the compiler inlines into a caller in flash. After building the player, run
+`esp32s3_player/check_iram.sh`. The player's log line shows where the slowest screen buffer fill lost its time.
 
 ## Using the decoder in your own project
 `decoder/` is self-contained. Include `elv_dec.h`, add `elv_pie.S`, define `ELV_PIE`, and set `ELV_MAXW` to your widest
