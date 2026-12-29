@@ -114,7 +114,8 @@ static void IRAM_ATTR fetch_lines(int first_line) {
 }
 
 // Fill the bounce buffer with the panel lines starting at first_pixel.
-static void IRAM_ATTR fill_bounce(uint16_t* out, int first_pixel) {
+// Returns the cycles spent waiting for the DMA that fetches the video lines.
+static uint32_t IRAM_ATTR fill_bounce(uint16_t* out, int first_pixel) {
   const int first_line = first_pixel / LCD_W;
   const int top = (LCD_H - video_h) / 2 & ~1, left = (LCD_W - video_w) / 2;
   const int right = LCD_W - left - video_w;
@@ -122,7 +123,9 @@ static void IRAM_ATTR fill_bounce(uint16_t* out, int first_pixel) {
     advance_frame();
     fetch_lines(0);
   }
+  const uint32_t wait_start = esp_cpu_get_cycle_count();
   screen_dma.wait();
+  const uint32_t waited = esp_cpu_get_cycle_count() - wait_start;
   const Strip& strip = strips[next_strip];
   next_strip ^= 1;
   if (first_line + BOUNCE_LINES < LCD_H) fetch_lines(first_line + BOUNCE_LINES);
@@ -143,6 +146,7 @@ static void IRAM_ATTR fill_bounce(uint16_t* out, int first_pixel) {
     }
     convert_two_lines(strip, y - strip.first, out + left);
   }
+  return waited;
 }
 
 // The ISR only reports the emptied buffer; SIMD cannot be used in an ISR, so a task does the work.
@@ -164,17 +168,23 @@ static bool IRAM_ATTR on_bounce_empty(esp_lcd_panel_handle_t, void* buffer, int 
   return false;
 }
 
-static void screen_task(void*) {
+// In internal RAM: the compiler inlines fill_bounce() here, which would otherwise run from flash.
+static void IRAM_ATTR screen_task(void*) {
   for (;;) {
     BounceRequest request;
     xQueueReceive(bounce_requests, &request, portMAX_DELAY);
     const uint32_t start = esp_cpu_get_cycle_count();
-    fill_bounce(request.buffer, request.first_pixel);
+    const uint32_t waited = fill_bounce(request.buffer, request.first_pixel);
     const uint32_t end = esp_cpu_get_cycle_count();
     stats.fill_cycles = stats.fill_cycles + (end - start);
     // Must be ready before the panel finishes the other buffer (about BOUNCE_LINES line times)
     const uint32_t delay = end - request.requested_at;
-    if (delay > stats.fill_delay_max) stats.fill_delay_max = delay;
+    if (delay > stats.fill_delay_max) {
+      stats.fill_delay_max = delay;
+      stats.slowest_start = start - request.requested_at;
+      stats.slowest_wait = waited;
+      stats.slowest_line = request.first_pixel / LCD_W;
+    }
     if (delay > 240000000u / refresh_hz * BOUNCE_LINES / LCD_TOTAL_H) stats.late_fills = stats.late_fills + 1;
   }
 }

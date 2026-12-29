@@ -44,6 +44,8 @@ struct Stats {
   volatile uint32_t stalls;          // frames not ready on time
   volatile uint32_t refreshes;
   volatile uint32_t fill_delay_max;   // from request until the bounce buffer is filled
+  // Of that slowest fill: cycles until the task started, cycles waiting for DMA, first panel line
+  volatile uint32_t slowest_start, slowest_wait, slowest_line;
   volatile uint32_t late_fills;       // buffers that missed the panel
   volatile uint64_t fill_cycles;
   uint64_t decode_cycles, audio_cycles;

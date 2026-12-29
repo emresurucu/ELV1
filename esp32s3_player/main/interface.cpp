@@ -167,11 +167,12 @@ static void draw_stats() {
   }
   if (valid && second % 10 == 0) {
     printf("%.1f s | %.1f fps | late %lu (10 s: %lu) | decode %.1f ms max %.1f | CPU %d%% %d%% | screen %.2f Hz, "
-           "draw %.0f%%, buffer max %.0f us, late %lu | audio %.1f%% | ready %d, buffered %d | SD %.2f MB/s | "
-           "RAM %d kB (largest %d), PSRAM %d kB | %.0f C\n",
+           "draw %.0f%%, buffer max %.0f us (line %lu: start %.0f, DMA %.0f), late %lu | "
+           "audio %.1f%% | ready %d, buffered %d | SD %.2f MB/s | RAM %d kB (largest %d), PSRAM %d kB | %.0f C\n",
            frames_to_ms(film_position()) / 1000., fps, (unsigned long)now.stalls, (unsigned long)recent, decode_ms,
            now.decode_max / 240e3, load[0], load[1], refresh, (now.fill_cycles - last.fill_cycles) / 2.4e6 / seconds,
-           now.fill_delay_max / 240., (unsigned long)now.late_fills,
+           now.fill_delay_max / 240., (unsigned long)now.slowest_line, now.slowest_start / 240.,
+           now.slowest_wait / 240., (unsigned long)now.late_fills,
            (now.audio_cycles - last.audio_cycles) / 2.4e6 / seconds, decoded_frames - number - 1, buffered, sd_speed,
            ram_kb, (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024, psram_kb, celsius);
     stats.decode_max = 0;
