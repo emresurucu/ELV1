@@ -161,3 +161,7 @@ With `-icount shift=2,sleep=off`, the cycle counter advances by a fixed amount p
 The benchmark is there to check correctness and compare decoder changes. It does not use the player's DMA transfers or
 its placement of the decoder in internal RAM, so it is slower than the player: the sample takes about 10.2 Mcycles per
 frame here with two cores, just over the real-time budget of 10, and frames are reported as late.
+
+**Quad PSRAM is too slow for 800x448.** An M5Stack CoreS3 SE (quad at 80 MHz, about 40 MB/s peak instead of 160) decodes the
+sample correctly, but needs 18.5 Mcycles per frame in this benchmark, about 13 fps
+([#5](https://github.com/emresurucu/ELV1/issues/5), measured with v1.0.0). Use a smaller picture on such boards.
