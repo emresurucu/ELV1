@@ -6,6 +6,9 @@
 // filter runs on the other core (ELV_ROW_WORKER), so its cost is zero.
 // SCALAR (-scalar) is for the plain C++ decoder; not calibrated on the board.
 
+#pragma once
+#include "common.h"
+
 static const double CPI = 1.3;  // cycles per instruction, in kernel costs
 
 struct CostModel {
@@ -17,8 +20,8 @@ struct CostModel {
 static const CostModel BOARD = {79.6, 1175, 2263, 0, 265, 1627, 0.88, 0.25};
 static const CostModel SCALAR = {59.8, 4600, 1600, 1400, 0, 4490, 1, 1};
 
-static bool SIMD = true;
-static CostModel cost_model = BOARD;
+extern bool SIMD;
+extern CostModel cost_model;  // the model in use: BOARD unless -scalar
 
 // Inverse DCT cost of one transform block. It depends on how far nonzero coefficients are from the corner.
 static double cycles_transform(const int16_t* levels, int last, int log2n) {

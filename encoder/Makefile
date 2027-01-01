@@ -1,13 +1,20 @@
-# Builds natively on x86 (SSE2) and ARM (NEON) processors.
-CXXFLAGS = -O3 -march=native -ffast-math -w -I../decoder
+# Builds natively on x86 (SSE2 or better) and ARM (NEON) processors.
+CXXFLAGS = -O3 -march=native -ffast-math -w -I../decoder -std=c++17 -MMD -MP
+MODULES = elvenc options picture transform coarse_motion motion_search mode_decision frame_encoder gop muxer input
 
 all: elvenc elvdec
 
-elvenc: elvenc.cpp cost.inc
-	$(CXX) $(CXXFLAGS) -o $@ elvenc.cpp -lpthread
+elvenc: $(MODULES:%=build/%.o)
+	$(CXX) -o $@ $^ -lpthread
 
-elvdec: elvdec.cpp
-	$(CXX) $(CXXFLAGS) -o $@ elvdec.cpp
+elvdec: build/elvdec.o
+	$(CXX) -o $@ $^
+
+build/%.o: %.cpp Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 clean:
-	rm -f elvenc elvdec
+	rm -rf build elvenc elvdec
+
+-include $(wildcard build/*.d)
