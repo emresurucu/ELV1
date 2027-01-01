@@ -152,6 +152,11 @@ More in [docs/DESIGN.md](docs/DESIGN.md), including what we tried and dropped, a
 
 Tried it on another board? [Open an issue](https://github.com/emresurucu/ELV1/issues) with your results.
 
+## Credits
+
+- [@ryzen3100](https://github.com/ryzen3100): about 5 times faster encoder, 7% faster decoder and 32x32 blocks
+  ([#2](https://github.com/emresurucu/ELV1/pull/2), [#3](https://github.com/emresurucu/ELV1/pull/3), [#4](https://github.com/emresurucu/ELV1/pull/4))
+
 ## License
 
 [MIT](LICENSE). The audio decoder is trimmed from libopus and keeps its
