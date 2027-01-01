@@ -30,12 +30,14 @@ Clip: Tears of Steel, (CC) Blender Foundation.</sub></p>
 > **This is the `development` branch (v1.2, not released yet).** The release downloads are still v1.1 and play v1.1 files only.
 > To try v1.2, clone with `-b development`, convert your film again and build the player from source.
 
-## What it does
+## What it is
 
-- **One core is enough.** v1.2 decodes the whole film on a single core. The other one runs the screen and sound, and should have room left for Wi-Fi or your own code
-- **Real films.** 800x448 at 24 frames a second, from an SD card
-- **Small files.** About 195 MB for an hour of film with sound
-- **A complete player.** Touch controls, seeking and live statistics
+<p align="center"><img src="docs/split.png" width="800" alt="Your computer converts the film once. The ESP32-S3 only decodes and plays it, on one core"></p>
+
+- **The chip does not encode.** You convert a film once on your computer. ELV1 is designed to make the chip's half, decoding, as easy as possible
+- **One core is enough.** v1.2 decodes on a single core. The other one runs the screen and sound, and should have room left for Wi-Fi or your own code
+- **Small files.** About 195 MB for an hour of 800x448 film with sound
+- **A complete player.** SD card, touch controls, seeking and live statistics
 
 ## Quick start
 
@@ -74,13 +76,13 @@ idf.py build flash monitor
 
 ## How fast is it?
 
-<p align="center"><img src="docs/speed.png" width="800" alt="Frames per second on a single core at 800x448: v1.2 42.5, v1.1 28.7, v1.0 17.8"></p>
+<p align="center"><img src="docs/speed.png" width="800" alt="Frames per second at 800x448. v1.2: 42.5 on one core. v1.1: 35.4 on two cores, 28.7 on one. v1.0: 31.4 on two cores, 25.6 on one"></p>
 
-**One core now does the whole job.** v1.0 and v1.1 also play at 24 fps, but their player needs both cores: one decodes, the other
-finishes each picture and writes it to memory. On one core, v1.0 is too slow and v1.1 has little room for heavy scenes.
-v1.2 is 2.4 times as fast as v1.0, so the second core is free for other work.
+**The second core is no longer needed.** An average just above 24 is not enough: heavy scenes take much longer than quiet ones.
+That is why the v1.0 and v1.1 players share the work between both cores. v1.2 is 1.7 times as fast as v1.0 on one core,
+so a single core has room to spare.
 
-<sub>Average over 1,000 frames of the same film clip at `-q 22`, decoding only.</sub>
+<sub>Average over 1,000 frames of the same film clip at `-q 22`, decoding only. The two-core results of v1.0 and v1.1 leave out a memory shortcut (DMA) that their player uses, so the player itself is somewhat faster.</sub>
 
 ## How small are the files?
 
@@ -98,10 +100,26 @@ H.265 is smaller still, but too heavy for this chip at this size.
 
 Details, and what we tried and dropped, are in the [design notes](docs/DESIGN.md).
 
+## Questions people ask
+
+**Can the ESP32-S3 record or encode ELV1 video?**
+No. Encoding needs a computer. The chip only plays.
+
+**Why not MJPEG?**
+MJPEG stores every frame as a full picture, so the files get much bigger. ELV1 mostly stores what changes between frames.
+
+**Why not H.264 or H.265?**
+They are great codecs, but software decoders for them are too slow on this chip for film at this size. ELV1 was built around what the chip is good at.
+
+**What was the hard part?**
+Memory, not the processor. Frames live in external PSRAM, which is slow to reach. v1.2 fetches the pixels it needs ahead of time.
+
+**Is there sound?**
+The sound is Opus and is decoded in real time, but this board has no audio output. Add an I2S amplifier and fill in `write_audio()`.
+
 ## Good to know
 
 - Films must be converted first. Files made for v1.1 or older must be converted again.
-- The board has no audio output. Sound is decoded in sync, but you need to add an I2S amplifier and fill in `write_audio()`.
 - The player supports this one board. The decoder is portable C++ and also runs on a PC.
 - No Wi-Fi streaming yet.
 
