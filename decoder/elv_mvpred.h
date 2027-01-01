@@ -10,15 +10,16 @@ namespace elv {
 //   m         : top left 8x8 block of the MB, stride: 8x8 row step
 //   is_b      : B frame
 //   want      : build only up to this candidate (speeds up the decoder); the encoder wants all
+//   width     : of the block, in 8x8s
 ELV_FAST static void merge_list(const MotionInfo* m, int stride, bool is_b, MotionInfo* out,
-                                int want = 3) {
+                                int want = 3, int width = 2) {
   const MotionInfo* neighbors[6] = {
-    m + stride - 1,  // bottom left
-    m - stride + 1,  // top, right half
-    m - stride + 2,  // top right
-    m - stride - 1,  // top left
-    m - 1,           // left
-    m - stride,      // top
+    m + stride - 1,          // bottom left (of the first MB row)
+    m - stride + width - 1,  // top, right end
+    m - stride + width,      // top right
+    m - stride - 1,          // top left
+    m - 1,                   // left
+    m - stride,              // top
   };
   int count = 0;
   for (int i = 0; i < 6 && count <= want; i++) {

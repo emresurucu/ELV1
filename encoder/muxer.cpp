@@ -16,7 +16,7 @@ void check_audio_length(const Muxer& muxer) {
   if (fabs(audio - video) > 0.5) printf("WARNING: audio and video durations differ by %.2f s\n", audio - video);
 }
 
-// Join .elv files without re-encoding. Old ELV1 and ELV2 files are also converted to ELV3.
+// Join .elv files without re-encoding. Old ELV1 and ELV2 files are also converted to ELV3; ELV4 stays as it is.
 // Audio is given with -audio; with a single input and no -audio, the input's audio is kept.
 int join_files() {
   Muxer muxer;
@@ -75,6 +75,7 @@ int join_files() {
       EncodedFrame frame;
       frame.type = b[3] & 3;
       frame.deblock = b[3] >> 2 & 7;
+      frame.has_block32 = !old && (b[3] >> 5 & 1);
       frame.qp = b[4];
       frame.refs[0] = b[5] & 15;
       frame.refs[1] = b[5] >> 4;

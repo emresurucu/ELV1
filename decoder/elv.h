@@ -129,6 +129,12 @@ struct Contexts {
   BitModel significant[4][5][7];   // [diagonal class][neighbor class]
   BitModel greater1[4][3][7];      // [position class][neighbor class]
   BitModel greater2[4][3][7];
+
+  // 32x32 blocks
+  BitModel block32[3];             // [number of 32x32 neighbors left+top]
+  BitModel block32_coded, block32_merge;
+  BitModel block32_merge_index[3];
+  BitModel block32_residual[3];    // [number of left+top MBs without residual]
 };
 
 inline void reset(Contexts& contexts) {
@@ -193,6 +199,13 @@ struct __attribute__((aligned(4))) MotionInfo {
   int16_t mv[2][2];  // [reference list][0 = x, 1 = y]
   int8_t ref;        // RefKind
   uint8_t residual;  // ResidualKind; used by the deblocking filter
+};
+
+// Four MBs (2x2, aligned) with one motion: 32x32 blocks. They exist only where all four are inside the frame.
+enum Block32 {
+  BLOCK32_NONE = 0,   // separate MBs
+  BLOCK32_SKIP = 1,   // no residual
+  BLOCK32_CODED = 2,  // each MB has a bit that tells whether it has a residual
 };
 
 // Lists used by a vector: for (l = first_list(m); l <= last_list(m); l++)

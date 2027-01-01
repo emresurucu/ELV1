@@ -99,6 +99,15 @@ static void write_mvd(Writer& w, Contexts& c, int axis, int diff) {
   w.bypass(diff < 0);
 }
 
+// Index into a merge candidate list, 0..3
+template <class Writer>
+static void write_merge_index(Writer& w, BitModel (&models)[3], int index) {
+  for (int i = 0; i < 3; i++) {
+    w.bit(models[i], index > i);
+    if (index <= i) break;
+  }
+}
+
 template <class Writer>
 static void write_partition(Writer& w, Contexts& c, int partition) {
   w.bit(c.partition[0], partition > 0);

@@ -5,11 +5,11 @@
 const Effort EFFORT[4] = {
   {.intra_modes = 4},  // I
   {.fully_coded = 4, .candidate_range = 1.25f, .precise_starts = 9, .subpel_rounds = 2, .bi_rounds = 4,
-   .split_threshold = 50, .split_gain = INFINITE_COST, .intra_modes = 4, .intra_threshold = 12},  // P
+   .split_threshold = 50, .split_gain = INFINITE_COST, .intra_modes = 4, .intra_threshold = 12, .block32_coded = 3},  // P
   {.fully_coded = 3, .candidate_range = 1.12f, .precise_starts = 1, .subpel_rounds = 2, .bi_rounds = 4,
-   .split_threshold = 120, .split_gain = 1, .intra_modes = 2, .intra_threshold = 12},  // B
+   .split_threshold = 120, .split_gain = 1, .intra_modes = 2, .intra_threshold = 12, .block32_coded = 2},  // B
   {.fully_coded = 3, .candidate_range = 1.12f, .precise_starts = 1, .subpel_rounds = 1, .bi_rounds = 2,
-   .split_threshold = INFINITE_COST, .split_gain = 0, .intra_modes = 2, .intra_threshold = 60},  // B that is not a reference
+   .split_threshold = INFINITE_COST, .split_gain = 0, .intra_modes = 2, .intra_threshold = 60, .block32_coded = 2},  // B that is not a reference
 };
 
 void FrameEncoder::write_residual(const MbChoice& mb, int mx, int my) {
@@ -52,38 +52,53 @@ void FrameEncoder::write_residual(const MbChoice& mb, int mx, int my) {
   }
 }
 
-void FrameEncoder::encode_macroblock(int mx, int my) {
+void FrameEncoder::choose_macroblock(MbChoice& best, int mx, int my) {
   MotionInfo* m = motion_at(mx, my);
-  MbChoice best;
   for (bool& valid : coef_costs_valid) valid = false;
   if (type != FRAME_I) try_inter(best, mx, my, m);
   if (type == FRAME_I || (best.cost > lambda * effort.intra_threshold && intra_may_win(mx, my))) try_intra(best, mx, my, m);
+}
 
-  // Bitstream
-  write_header(rc, best, mx, my, m);
+// Update the state seen by later MBs.
+void FrameEncoder::store_macroblock(const MbChoice& best, int mx, int my) {
+  MotionInfo* m = motion_at(mx, my);
   skip_grid[my * codec.mbw + mx] = best.skip;
   intra_grid[my * codec.mbw + mx] = best.intra;
   if (!best.intra) set_modes(mx * 4, my * 4, 4, MODE_DC);
   int coded = 0;  // one bit per 8x8
   if (!best.skip) {
-    write_residual(best, mx, my);
+    for (int k = 0; best.intra && k < (1 << (2 * best.tx)); k++) {
+      const BlockPosition pos = block_position(best.tx, k);
+      set_modes(mx * 4 + pos.x / 4, my * 4 + pos.y / 4, 4 >> best.tx, best.luma_modes[best.tx == 1 ? k * 4 : k]);
+    }
     for (int k = 0; k < (1 << (2 * best.tx)); k++)
       if (best.last[k] >= 0) coded |= best.tx == 0 ? 15 : best.tx == 1 ? 1 << k : 1 << (k >> 2);
   }
 
-  // State seen by later MBs
   for (int i = 0; i < 4; i++) {
     MotionInfo motion = best.motion[i];
     motion.residual = (coded >> i & 1) ? (best.tx == 0 ? RESIDUAL_TX16 : RESIDUAL_CODED) : RESIDUAL_NONE;
     m[(i >> 1) * mi_stride + (i & 1)] = motion;
   }
-  cycles += cycles_macroblock(best);
   const u8* planes[3] = {best.Y, best.U, best.V};
   for (int p = 0; p < 3; p++) {
     const int n = p ? 8 : 16, stride = recon->stride(p);
     for (int y = 0; y < n; y++)
       memcpy(recon->plane(p) + (my * n + y) * stride + mx * n, planes[p] + y * n, n);
   }
+}
+
+void FrameEncoder::encode_macroblock(int mx, int my) {
+  MbChoice& best = chosen[mx];
+  if (!is_chosen[mx]) {
+    best = MbChoice();
+    choose_macroblock(best, mx, my);
+  }
+  is_chosen[mx] = false;
+  write_header(rc, best, mx, my, motion_at(mx, my));
+  if (!best.skip) write_residual(best, mx, my);
+  store_macroblock(best, mx, my);
+  cycles += cycles_macroblock(best);
 }
 
 // Choose filter strength (0..7) by trial: the one minimizing true SSE wins.
@@ -159,11 +174,20 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   }
   recon = std::make_shared<Picture>();
   recon->alloc(W, H);
-  for (int my = 0; my < codec.mbh; my++)
-    for (int mx = 0; mx < codec.mbw; mx++) encode_macroblock(mx, my);
-  rc.finish();
+  block32_grid.assign((codec.mbw / 2 + 1) * (codec.mbh / 2 + 1), BLOCK32_NONE);
+  chosen.resize(codec.mbw);
+  is_chosen.assign(codec.mbw, false);
+  block32_lower.resize(codec.mbw);
 
   EncodedFrame frame;
+  frame.has_block32 = opt.block32 && type != FRAME_I;
+  for (int my = 0; my < codec.mbh; my++)
+    for (int mx = 0; mx < codec.mbw; mx++) {
+      if (frame.has_block32 && !(mx & 1) && encode_block32_row(mx, my)) mx++;
+      else encode_macroblock(mx, my);
+    }
+  rc.finish();
+
   int deblock;
   PicturePtr final_picture = choose_deblocking(qp, deblock, frame.sse);
   if (type != FRAME_B_NONREF) {

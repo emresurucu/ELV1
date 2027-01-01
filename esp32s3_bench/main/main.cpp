@@ -230,7 +230,7 @@ static bool allocate_video() {
 static void bench_task_main(void*) {
   video_file = map_partition("video");
   audio_file = map_partition("audio");
-  const bool has_video = video_file.has_magic("ELV3"), has_audio = audio_file.has_magic("ELA1");
+  const bool has_video = video_file.has_magic("ELV3") || video_file.has_magic("ELV4"), has_audio = audio_file.has_magic("ELA1");
   audio_task.finished = xSemaphoreCreateBinary();
 #ifdef ELV_ROW_WORKER
   xTaskCreatePinnedToCore(row_task, "row", 4096, nullptr, 15, &row_task_handle, 0);
@@ -250,7 +250,7 @@ static void bench_task_main(void*) {
     (void)single_hash;
 #endif
   } else {
-    printf("no ELV3 file in the video partition\n");
+    printf("no ELV3 or ELV4 file in the video partition\n");
   }
 
   if (has_audio) {
