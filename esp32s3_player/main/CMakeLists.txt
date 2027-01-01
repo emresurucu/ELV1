@@ -1,5 +1,5 @@
 idf_component_register(
-  SRCS "main.cpp" "decode.cpp" "ui.cpp" "yuv_rgb565.S" "../../decoder/elv_pie.S"
+  SRCS "main.cpp" "board.cpp" "source.cpp" "reader.cpp" "decoder_tasks.cpp" "audio.cpp" "screen.cpp" "interface.cpp" "decode.cpp" "ui.cpp" "yuv_rgb565.S" "../../decoder/elv_pie.S"
   INCLUDE_DIRS "." "../../decoder"
   LDFRAGMENTS linker.lf
   REQUIRES elv_audio esp_lcd esp_driver_i2c esp_driver_sdspi esp_driver_spi esp_driver_gpio esp_driver_tsens fatfs sdmmc

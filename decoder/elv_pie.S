@@ -186,6 +186,23 @@ elv_pie_h3:
     retw.n
     .size   elv_pie_h3, .-elv_pie_h3
 
+// (dst, src, src_stride, dst_stride, h): 32-pixel wide copy, both 16-byte aligned
+    .align  4
+    .global elv_pie_copy32a
+    .type   elv_pie_copy32a, @function
+elv_pie_copy32a:
+    entry   a1, 32
+    addi a4, a4, -16
+    addi a5, a5, -16
+    loopgtz a6, 1f
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.xp q1, a3, a4
+    ee.vst.128.ip q0, a2, 16
+    ee.vst.128.xp q1, a2, a5
+1:
+    retw.n
+    .size   elv_pie_copy32a, .-elv_pie_copy32a
+
 // (dst, src, dst_stride, h, k): intermediate buffer -> unsigned pixels
     .align  4
     .global elv_pie_out16

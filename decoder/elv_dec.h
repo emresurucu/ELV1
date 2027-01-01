@@ -13,6 +13,8 @@
 //   ELV_PIE       : use the ESP32-S3 SIMD kernels (elv_pie.S)
 //   ELV_ROW_WORKER: work with two windows; filtering and writing decoded rows can go to the other core
 #pragma once
+#include <stddef.h>
+
 #include "elv.h"
 
 #define ELV_AI_M inline __attribute__((always_inline))  // ELV_AI for member functions
@@ -114,9 +116,12 @@ struct Work {
   // Neighbor MB state: *_left is to the left, *_top[mb] above
   uint8_t skip_left, skip_top[MAXW / 16 + 1];
   uint8_t intra_left, intra_top[MAXW / 16 + 1];
-  uint8_t mode_left[4], mode_top[MAXW / 4];  // intra mode per 4x4
+  uint8_t mode_left[4] ELV_ALIGN16, mode_top[MAXW / 4] ELV_ALIGN16;  // intra mode per 4x4
 
-  uint32_t top_rows[3][MAXW / 4 + 8];  // unfiltered last row of the MB row above (Y, U, V)
+  // Unfiltered last row of the MB row above (Y, U, V). It starts at TOP_START, so that SIMD can copy it; the
+  // pixels just before and after are read too, by blocks at the frame edges.
+  static constexpr int TOP_START = 16;
+  uint8_t top_rows[3][TOP_START + MAXW + 16] ELV_ALIGN16;
 
   // What one MB row and its filter need. Above the pixels, 8 luma (4 chroma) rows of the previous
   // row whose filtering is not finished yet are carried. With ELV_ROW_WORKER the next row is
@@ -133,7 +138,8 @@ struct Work {
 
   Scratch scratch;
   int32_t coef[256];              // stays all zero between blocks (idct_add clears it)
-  uint8_t levels[18 * 18 + 4];    // clipped levels for context selection, with a zero border
+  uint8_t levels[18 * 18 + 4] ELV_ALIGN16;  // clipped levels for context selection, with a zero border;
+                                            // all zero between blocks
   Edge edge;
 };
 
@@ -233,16 +239,13 @@ ELV_AI int read_level(RangeDecoder& rc, Contexts& c, int cls, int scan_index, in
 
 // Read the block's coefficients into work.coef, scaled.
 // max_x, max_y: largest column and row of nonzero coefficients, magnitude: sum of their absolute values
-ELV_FAST static void read_coefs(Work& work, Contexts& c, int cls, int log2n, const uint8_t* scan,
+ELV_AI void read_coefs(Work& work, Contexts& c, int cls, int log2n, const uint8_t* scan,
                                 int qstep, int& max_x, int& max_y, int& magnitude) {
   RangeDecoder rc = work.rc;  // local copy: keeps the fields in registers
   const int last = read_last_position(rc, c, cls, log2n);
 
   const int n = 1 << log2n, stride = n + 2;
   uint8_t* levels = work.levels;
-  PixelWord* clear = (PixelWord*)levels;
-  for (int i = (stride * stride + 3) >> 2; i > 0; i--) *clear++ = 0;
-
   int32_t* coef = work.coef;
   max_x = max_y = magnitude = 0;
   bool first = true;  // the last coefficient is already known to be nonzero
@@ -263,12 +266,15 @@ ELV_FAST static void read_coefs(Work& work, Contexts& c, int cls, int log2n, con
     if (x > max_x) max_x = x;
     if (y > max_y) max_y = y;
   }
+  // Coefficients cluster in the corner, so this is far less than the whole array.
+  PixelWord* clear = (PixelWord*)levels;
+  for (int i = (max_y * stride + max_x) >> 2; i >= 0; i--) *clear++ = 0;
   work.rc = rc;
 }
 
 // Read one transform block and add it to dst
 template <int Log2N>
-ELV_FAST static void decode_residual(Work& work, Contexts& c, int cls, int qstep, uint8_t* dst,
+ELV_STAGE void decode_residual(Work& work, Contexts& c, int cls, int qstep, uint8_t* dst,
                                      int stride) {
   int max_x, max_y, magnitude;
   ELV_T(STAGE_COEFS);
@@ -308,7 +314,7 @@ ELV_FAST static int read_mvd(RangeDecoder& rc, Contexts& c, int axis) {
 }
 
 // Read the partitioning, references and vectors of a non-merge MB.
-ELV_FAST static void read_motion(Work& work, Contexts& c, MotionInfo* m, int stride, int frame_type) {
+ELV_AI void read_motion(Work& work, Contexts& c, MotionInfo* m, int stride, int frame_type) {
   RangeDecoder& rc = work.rc;
   int partition = 0;
   if (rc.bit(c.partition[0])) partition = rc.bit(c.partition[1]) ? 3 : 1 + rc.bit(c.partition[2]);
@@ -346,6 +352,12 @@ struct FrameState {
   int mi_stride;
   int y_stride, c_stride;  // bytes
   uint8_t* uniform;        // Window::uniform
+
+  // Skipped MBs with the same motion next to each other, not predicted yet
+  struct {
+    MotionInfo motion;
+    int mx, count;
+  } run;
 };
 
 struct Macroblock {
@@ -365,21 +377,52 @@ ELV_AI void predict_inter_block(FrameState& fs, Macroblock& mb, const MotionInfo
                (PixelWord*)(mb.v + y / 2 * C + x / 2), C / 4, fs.work.scratch);
 }
 
-// Inter MB: read the motion and write the prediction into the window.
-ELV_AI void decode_inter_prediction(FrameState& fs, Macroblock& mb) {
-  Work& work = fs.work;
+// Predict the pending run. mb: any MB of the row
+ELV_AI void finish_run(FrameState& fs, const Macroblock& mb) {
+  if (!fs.run.count) return;
+  const int back = mb.mx - fs.run.mx;
+  ELV_T(STAGE_MOTION);
+  predict_run(fs.refs, fs.W, fs.H, fs.run.motion, fs.run.mx * 16, mb.my * 16, fs.run.count, mb.y - back * 16,
+              fs.y_stride, mb.u - back * 8, mb.v - back * 8, fs.c_stride, fs.work.scratch);
+  ELV_T(STAGE_OTHER);
+  fs.run.count = 0;
+}
+
+// Motion of a skip or merge MB: an index into the candidate list
+ELV_AI MotionInfo read_merge(FrameState& fs, const Macroblock& mb) {
+  int index = 0;
+  while (index < 3 && fs.rc.bit(fs.c.merge_index[index])) index++;
+  MotionInfo candidates[4];
+  merge_list(mb.mi, fs.mi_stride, fs.type != FRAME_P, candidates, index);
+  return candidates[index];
+}
+
+// Skipped MB: only note the motion; finish_run() predicts it together with its neighbors.
+ELV_AI void decode_skip(FrameState& fs, Macroblock& mb) {
+  MotionInfo* m = mb.mi;
+  const MotionInfo motion = read_merge(fs, mb);
+  m[0] = m[1] = m[fs.mi_stride] = m[fs.mi_stride + 1] = motion;
+  if (fs.run.count && same_motion(fs.run.motion, motion)) {
+    fs.uniform[mb.mx] = 2;
+  } else {
+    finish_run(fs, mb);
+    fs.uniform[mb.mx] = 1;
+    fs.run.motion = motion;
+    fs.run.mx = mb.mx;
+  }
+  fs.run.count++;
+}
+
+// Other inter MBs: read the motion and write the prediction into the window.
+ELV_STAGE void decode_inter_prediction(FrameState& fs, Macroblock& mb) {
   MotionInfo* m = mb.mi;
   const int ms = fs.mi_stride;
 
   bool whole = true;  // do all four 8x8s carry the same motion
-  if (mb.skip || fs.rc.bit(fs.c.merge)) {
-    int index = 0;
-    while (index < 3 && fs.rc.bit(fs.c.merge_index[index])) index++;
-    MotionInfo candidates[4];
-    merge_list(m, ms, fs.type != FRAME_P, candidates, index);
-    m[0] = m[1] = m[ms] = m[ms + 1] = candidates[index];
+  if (fs.rc.bit(fs.c.merge)) {
+    m[0] = m[1] = m[ms] = m[ms + 1] = read_merge(fs, mb);
   } else {
-    read_motion(work, fs.c, m, ms, fs.type);
+    read_motion(fs.work, fs.c, m, ms, fs.type);
     whole = same_motion(m[0], m[1]) && same_motion(m[0], m[ms]) && same_motion(m[0], m[ms + 1]);
   }
   fs.uniform[mb.mx] = whole;
@@ -387,7 +430,8 @@ ELV_AI void decode_inter_prediction(FrameState& fs, Macroblock& mb) {
   // Merge blocks with the same motion for prediction: a large block is cheaper.
   ELV_T(STAGE_MOTION);
   if (whole) {
-    predict_inter_block(fs, mb, m[0], 0, 0, 16, 16);
+    predict_run(fs.refs, fs.W, fs.H, m[0], mb.mx * 16, mb.my * 16, 1, mb.y, fs.y_stride, mb.u, mb.v, fs.c_stride,
+                fs.work.scratch);
   } else {
     for (int by = 0; by < 2; by++) {
       const MotionInfo* row = m + by * ms;
@@ -399,12 +443,10 @@ ELV_AI void decode_inter_prediction(FrameState& fs, Macroblock& mb) {
     }
   }
   ELV_T(STAGE_OTHER);
-
-  for (int i = 0; i < 4; i++) work.mode_left[i] = work.mode_top[mb.mx * 4 + i] = MODE_DC;
 }
 
 // Read the intra mode and predict the luma block. (bx, by): 4x4 position in the MB, n4: size in 4x4 units
-ELV_AI void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by, int n4, int log2n) {
+ELV_STAGE void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by, int n4, int log2n) {
   Work& work = fs.work;
   uint8_t* mode_left = work.mode_left + by;
   uint8_t* mode_top = work.mode_top + mb.mx * 4 + bx;
@@ -414,7 +456,7 @@ ELV_AI void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by, in
   ELV_T(STAGE_INTRA);
   uint8_t* dst = mb.y + by * 4 * fs.y_stride + bx * 4;
   // The row above the MB is already filtered, so the unfiltered row saved there is used.
-  const uint8_t* above = by ? dst - fs.y_stride : (uint8_t*)work.top_rows[0] + 4 + mb.mx * 16 + bx * 4;
+  const uint8_t* above = by ? dst - fs.y_stride : work.top_rows[0] + Work::TOP_START + mb.mx * 16 + bx * 4;
   const bool has_top = mb.has_top || by;
   load_edge(work.edge, above, dst, fs.y_stride, n4 * 4, has_top, mb.has_left || bx,
             has_top && has_top_right(bx, by, n4, mb.has_top_right));
@@ -423,7 +465,7 @@ ELV_AI void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by, in
 }
 
 // Luma prediction (if intra) and residual. Returns: one "has residual" bit per 8x8.
-ELV_AI int decode_luma(FrameState& fs, Macroblock& mb) {
+ELV_STAGE int decode_luma(FrameState& fs, Macroblock& mb) {
   Work& work = fs.work;
   RangeDecoder& rc = fs.rc;
   Contexts& c = fs.c;
@@ -459,7 +501,7 @@ ELV_AI int decode_luma(FrameState& fs, Macroblock& mb) {
   return coded;
 }
 
-ELV_AI void decode_chroma(FrameState& fs, Macroblock& mb, bool luma_coded) {
+ELV_STAGE void decode_chroma(FrameState& fs, Macroblock& mb, bool luma_coded) {
   Work& work = fs.work;
   RangeDecoder& rc = fs.rc;
   Contexts& c = fs.c;
@@ -474,7 +516,7 @@ ELV_AI void decode_chroma(FrameState& fs, Macroblock& mb, bool luma_coded) {
     uint8_t* dst = plane ? mb.v : mb.u;
     if (mb.intra) {
       ELV_T(STAGE_INTRA);
-      const uint8_t* above = (uint8_t*)work.top_rows[1 + plane] + 4 + mb.mx * 8;
+      const uint8_t* above = work.top_rows[1 + plane] + Work::TOP_START + mb.mx * 8;
       load_edge(work.edge, above, dst, C, 8, mb.has_top, mb.has_left, mb.has_top_right);
       intra_predict(work.edge, mode, 8, 3, dst, C);
       ELV_T(STAGE_OTHER);
@@ -485,11 +527,31 @@ ELV_AI void decode_chroma(FrameState& fs, Macroblock& mb, bool luma_coded) {
   }
 }
 
+// MB with a residual (which may still turn out empty)
+ELV_STAGE void decode_coded_macroblock(FrameState& fs, Macroblock& mb) {
+  RangeDecoder& rc = fs.rc;
+  Contexts& c = fs.c;
+  const int ms = fs.mi_stride;
+  if (!mb.intra) {
+    decode_inter_prediction(fs, mb);
+  } else {
+    for (int i = 0; i < 4; i++) mb.mi[(i >> 1) * ms + (i & 1)].ref = REF_INTRA;
+  }
+  mb.tx = rc.bit(c.tx_size[mb.intra][0]) ? 1 + rc.bit(c.tx_size[mb.intra][1]) : 0;
+  const int coded = decode_luma(fs, mb);  // one bit per 8x8
+  decode_chroma(fs, mb, coded != 0);
+  if (coded) fs.uniform[mb.mx] = 0;
+  for (int i = 0; i < 4; i++) {
+    mb.mi[(i >> 1) * ms + (i & 1)].residual =
+        (coded >> i & 1) ? (mb.tx == 0 ? RESIDUAL_TX16 : RESIDUAL_CODED) : RESIDUAL_NONE;
+  }
+}
+
 ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
   Work& work = fs.work;
   RangeDecoder& rc = fs.rc;
   Contexts& c = fs.c;
-  const int mx = mb.mx, ms = fs.mi_stride;
+  const int mx = mb.mx;
 
   mb.skip = false;
   mb.intra = true;
@@ -503,22 +565,16 @@ ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
   work.intra_left = work.intra_top[mx] = mb.intra;
 
   if (!mb.intra) {
-    decode_inter_prediction(fs, mb);
-  } else {
-    for (int i = 0; i < 4; i++) mb.mi[(i >> 1) * ms + (i & 1)].ref = REF_INTRA;
+    PixelWord* const mode_left = (PixelWord*)work.mode_left;
+    PixelWord* const mode_top = (PixelWord*)&work.mode_top[mx * 4];
+    *mode_left = *mode_top = splat4(MODE_DC);
   }
-
-  int coded = 0;  // one bit per 8x8
-  if (!mb.skip) {
-    mb.tx = rc.bit(c.tx_size[mb.intra][0]) ? 1 + rc.bit(c.tx_size[mb.intra][1]) : 0;
-    coded = decode_luma(fs, mb);
-    decode_chroma(fs, mb, coded != 0);
+  if (mb.skip) {
+    decode_skip(fs, mb);
+    return;
   }
-  if (coded) fs.uniform[mx] = 0;
-  for (int i = 0; i < 4; i++) {
-    mb.mi[(i >> 1) * ms + (i & 1)].residual =
-        (coded >> i & 1) ? (mb.tx == 0 ? RESIDUAL_TX16 : RESIDUAL_CODED) : RESIDUAL_NONE;
-  }
+  finish_run(fs, mb);  // intra prediction reads the pixels on the left
+  decode_coded_macroblock(fs, mb);
 }
 
 // ---- Decoder ------------------------------------------------------------------------------------
@@ -526,10 +582,12 @@ ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
 // Aligned word copy. bytes is a multiple of 4.
 ELV_FAST static void copy_words(PixelWord* dst, const PixelWord* src, int bytes) {
 #ifdef ELV_PIE
-  elv_pie_blk64(dst, src, bytes >> 6);
-  dst += bytes >> 6 << 4;
-  src += bytes >> 6 << 4;
-  bytes &= 63;
+  if (ELV_LIKELY(!(((intptr_t)dst | (intptr_t)src) & 15))) {  // chroma rows may be only 8-byte aligned
+    elv_pie_blk64(dst, src, bytes >> 6);
+    dst += bytes >> 6 << 4;
+    src += bytes >> 6 << 4;
+    bytes &= 63;
+  }
 #endif
   for (; bytes >= 16; bytes -= 16, src += 4, dst += 4) {
     dst[0] = src[0];
@@ -554,6 +612,7 @@ struct Decoder {
     w->mbh = H >> 4;
     for (int i = 0; i < NREF; i++) slot[i] = slots[i];
     for (int i = 0; i < 256; i++) w->coef[i] = 0;
+    for (uint8_t& level : w->levels) level = 0;
   }
 
   // Read only the frame header (HDR bytes):
@@ -659,7 +718,7 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
                    refs,   f.type,  QSTEP[f.qp],
                    W,      H,       mbw,
                    mi_stride, W,    W / 2,
-                   0};
+                   0,      {}};
 
   // No neighbors above or left of the frame
   for (int i = 0; i < mi_stride; i++)
@@ -690,14 +749,13 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
       mb.has_top = has_top;
       mb.has_top_right = has_top && mx + 1 < mbw;
       decode_macroblock(fs, mb);
+      if (mx + 1 == mbw) finish_run(fs, mb);
     }
 
     // Save the unfiltered last row for the next row's intra prediction, then filter.
     for (int plane = 0; plane < 3; plane++) {
       const uint8_t* last = plane == 0 ? Y + 15 * fs.y_stride : (plane == 1 ? U : V) + 7 * fs.c_stride;
-      const PixelWord* src = (const PixelWord*)last;
-      PixelWord* dst = (PixelWord*)((uint8_t*)work.top_rows[plane] + 4);
-      for (int i = (plane ? fs.c_stride : fs.y_stride) >> 2; i > 0; i--) *dst++ = *src++;
+      copy_words((PixelWord*)(work.top_rows[plane] + Work::TOP_START), (const PixelWord*)last, plane ? fs.c_stride : fs.y_stride);
     }
     if (worker.post) {
       worker.post(worker.ctx, my);
@@ -708,7 +766,10 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
       finish_row(my);
     }
     Work::Window& next = work.windows[(my + 1) % ELV_NWIN];
-    for (int i = 0; i < mi_stride; i++) next.mi[0][i] = window.mi[2][i];
+    const PixelWord* mi_from = (const PixelWord*)window.mi[2];
+    PixelWord* mi_to = (PixelWord*)next.mi[0];
+    static_assert(sizeof window.mi[0] % 4 == 0 && offsetof(Work::Window, mi) % 4 == 0, "copied as words");
+    for (int i = sizeof window.mi[0] / 4; i > 0; i--) *mi_to++ = *mi_from++;
     for (int i = 0; i < mbw; i++) next.uniform[MAXW / 16 + i] = window.uniform[i];
   }
   return f;
