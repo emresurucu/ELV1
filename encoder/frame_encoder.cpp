@@ -13,6 +13,7 @@ const Effort EFFORT[4] = {
 };
 
 void FrameEncoder::write_residual(const MbChoice& mb, int mx, int my) {
+  BitRecorder& rc = row_bits[my].residual;
   rc.bit(c->tx_size[mb.intra][0], mb.tx > 0);
   if (mb.tx) rc.bit(c->tx_size[mb.intra][1], mb.tx == 2);
 
@@ -95,8 +96,12 @@ void FrameEncoder::encode_macroblock(int mx, int my) {
     choose_macroblock(best, mx, my);
   }
   is_chosen[mx] = false;
-  write_header(rc, best, mx, my, motion_at(mx, my));
+  write_header(row_bits[my].header, best, mx, my, motion_at(mx, my));
   if (!best.skip) write_residual(best, mx, my);
+  if (!best.intra) {
+    cycles += cycles_fetch(best.motion, mx, my);
+    mark_tiles(best.motion, mx, my);
+  }
   store_macroblock(best, mx, my);
   cycles += cycles_macroblock(best);
 }
@@ -155,7 +160,7 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   cycle_lambda = cycle_weight * lambda / 1000;
   build_cycle_cost();
   if (type == FRAME_I)
-    for (auto& contexts : codec.contexts) reset(contexts);
+    for (int i = 0; i < 3; i++) reset(codec.contexts[i], i);
   c = &codec.contexts[type > FRAME_B ? FRAME_B : type];
 
   mi_stride = codec.mbw * 2 + 2;
@@ -178,6 +183,8 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   chosen.resize(codec.mbw);
   is_chosen.assign(codec.mbw, false);
   block32_lower.resize(codec.mbw);
+  row_bits.resize(codec.mbh);
+  tile_stamp.assign(2 * (W / 16) * (H / 4 + (H / 2 + 3) / 4), 0);
 
   EncodedFrame frame;
   frame.has_block32 = opt.block32 && type != FRAME_I;
@@ -186,6 +193,12 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
       if (frame.has_block32 && !(mx & 1) && encode_block32_row(mx, my)) mx++;
       else encode_macroblock(mx, my);
     }
+  RangeEncoder rc;
+  row_bits[0].header.replay(rc);
+  for (int my = 0; my < codec.mbh; my++) {
+    if (my + 1 < codec.mbh) row_bits[my + 1].header.replay(rc);
+    row_bits[my].residual.replay(rc);
+  }
   rc.finish();
 
   int deblock;

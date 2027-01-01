@@ -27,6 +27,10 @@ Clip: Tears of Steel, (CC) Blender Foundation.</sub></p>
 <p align="center"><img src="docs/quality.png" width="800" alt="Two film frames, source on the left and ELV1 on the right"><br>
 <sub>Source on the left, ELV1 at 400 kbps on the right. 1.5x crops.</sub></p>
 
+> **This is the `development` branch.** One core now does all the decoding, so the other one is free for the screen and sound,
+> and should have room left for Wi-Fi or your own code. Files made with v1.1 or older have to be encoded again.
+> The measurements below are still from the released versions.
+
 ELV1 is a **video codec**, a **PC encoder** and a **film player**, built from scratch for one small chip.
 The encoder knows what every block costs to decode on an ESP32-S3, and spends bits and quality to keep the film within its CPU budget.
 

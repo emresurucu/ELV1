@@ -9,23 +9,25 @@
 //   luma:   80: 21 (Y * 21/128)   96: 2   112: 0xF8   128: 4   144: 16   160: 0xE0
     .text
 
-// void yuv_chroma_line(int8_t* out, const uint8_t* u, const uint8_t* v, int n, const void* k)
-// Expand n x 16 chroma samples into 32-pixel contributions: R, G, B per 16 pixels (3 x 16 bytes).
-// The result is shared by two adjacent lines. u and v must be 8-byte aligned, out 16-byte aligned.
+// Pixels come as 64-byte tiles of 4 rows x 16 bytes (decoder/elv_tiles.h): the next 16 bytes of a line are 64 bytes away.
+
+// void yuv_chroma_line(int8_t* out, const uint8_t* uv, int n, const void* k)
+// Expand n x 16 samples of U and V (interleaved, 2 tiles) into 32-pixel contributions: R, G, B per 16 pixels
+// (3 x 16 bytes). The result is shared by two adjacent lines. uv and out must be 16-byte aligned.
     .align  4
     .global yuv_chroma_line
     .type   yuv_chroma_line, @function
 yuv_chroma_line:
     entry   a1, 32
     ssai    7
-    addi    a7, a6, 64
+    movi.n  a6, 64
+    add.n   a7, a5, a6
     ee.vld.128.ip q7, a7, 0
-    loopgtz a5, 1f
-    ee.vld.l.64.ip q0, a3, 8
-    ee.vld.l.64.ip q1, a4, 8
-    ee.vld.h.64.ip q0, a3, 8
-    ee.vld.h.64.ip q1, a4, 8
-    mov.n   a7, a6
+    loopgtz a4, 1f
+    ee.vld.128.xp q0, a3, a6
+    ee.vld.128.xp q1, a3, a6
+    mov.n   a7, a5
+    ee.vunzip.8 q0, q1          // U, V
     ee.vld.128.ip q2, a7, 16
     ee.xorq q0, q0, q7          // U - 128; twice this is the B contribution
     ee.xorq q1, q1, q7          // V - 128
@@ -56,7 +58,7 @@ yuv_chroma_line:
     .size   yuv_chroma_line, .-yuv_chroma_line
 
 // void yuv_rgb_line(uint16_t* out, const uint8_t* y, const int8_t* chroma, int n, const void* k)
-// One line of n x 16 pixels. out and y MUST be 16-byte aligned (otherwise writes are shifted).
+// One line of n x 16 pixels, from n tiles. out and y MUST be 16-byte aligned (otherwise writes are shifted).
     .align  4
     .global yuv_rgb_line
     .type   yuv_rgb_line, @function
@@ -67,8 +69,9 @@ yuv_rgb_line:
     ee.vld.128.ip q7, a7, 16
     ee.vld.128.ip q6, a7, 16
     addi    a6, a6, 96
+    movi.n  a8, 64
     loopgtz a5, 1f
-    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.xp q0, a3, a8
     mov.n   a7, a6
     ee.vld.128.ip q1, a7, 16
     ee.xorq q0, q0, q7

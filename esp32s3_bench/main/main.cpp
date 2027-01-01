@@ -1,12 +1,12 @@
 // ELV on-board benchmark. Drives no screen or speaker; measures only decode cost and correctness.
-//   1) video, one core
-//   2) video, rows (filtering and PSRAM writes) finished by the other core
-//   3) audio only
-//   4) audio + video together
+//   1) video (on one core)
+//   2) audio only
+//   3) video, with audio on the other core
 #include <stdio.h>
 #include <string.h>
 
 #include "esp_attr.h"
+#include "esp_cache.h"
 #include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_partition.h"
@@ -16,6 +16,7 @@
 
 #include "elv_audio.h"
 #include "elv_dec.h"
+#include "elv_dma.h"
 
 static const int64_t CPU_HZ = 240000000;
 static const int FPS = 24;
@@ -51,39 +52,10 @@ static MappedFile map_partition(const char* name) {
 static elv::Work* work;
 static uint8_t* slots[elv::NREF];
 static elv::Decoder decoder;
-
-#ifdef ELV_ROW_WORKER
-// Finishes on core 0 the MB rows decoded by core 1. DMA version: esp32s3_player
-static TaskHandle_t row_task_handle;
-static volatile int posted_row = -1, finished_row = -1;
-
-static void row_task(void*) {
-  for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    while (finished_row < posted_row) {
-      __sync_synchronize();
-      decoder.finish_row(finished_row + 1);
-      __sync_synchronize();
-      finished_row = finished_row + 1;
-    }
-  }
-}
-
-static void post_row(void*, int row) {
-  if (row == 0) finished_row = posted_row = -1;  // the previous frame was done
-  __sync_synchronize();
-  posted_row = row;
-  xTaskNotifyGive(row_task_handle);
-}
-
-static void wait_row(void*, int row) {
-  while (finished_row < row) {}
-  __sync_synchronize();
-}
-#endif
+static DRAM_ATTR elv::TileDma tile_dma;
 
 // Decode the whole file, print the result line. Returns the combined hash of the sampled frames.
-static uint32_t measure_video(const char* label, bool use_worker) {
+static uint32_t measure_video(const char* label) {
   const uint8_t* file = video_file.data;
   elv::FileHeader header;
   elv::read_file_header(file, header);
@@ -92,9 +64,7 @@ static uint32_t measure_video(const char* label, bool use_worker) {
 
   decoder = elv::Decoder();
   decoder.init(work, W, H, slots);
-#ifdef ELV_ROW_WORKER
-  if (use_worker) decoder.worker = {nullptr, post_row, wait_row};
-#endif
+  decoder.mover = tile_dma.mover();
 
   // Player simulation: `clock` is decoder time in cycles. A slot cannot be written before the old
   // frame in it has been displayed; a frame that misses its display time counts as late.
@@ -131,6 +101,7 @@ static uint32_t measure_video(const char* label, bool use_worker) {
 
     if (i % 16 == 0) {
       uint32_t hash = 0;
+      esp_cache_msync(slots[info.store], frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);  // DMA wrote it
       const elv::PixelWord* words = (const elv::PixelWord*)slots[info.store];
       for (int k = 0; k < frame_bytes / 4; k++) hash = hash * 31 + words[k];
       combined_hash = combined_hash * 31 + hash;
@@ -217,12 +188,13 @@ static bool allocate_video() {
   const uint8_t* file = video_file.data;
   const int W = file[4] | file[5] << 8, H = file[6] | file[7] << 8;
   bool ok = W <= elv::MAXW;
-  work = (elv::Work*)heap_caps_aligned_alloc(64, sizeof(elv::Work), MALLOC_CAP_INTERNAL);
+  work = (elv::Work*)heap_caps_aligned_alloc(64, sizeof(elv::Work), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
   ok &= work != nullptr;
   for (auto& slot : slots) {
-    slot = (uint8_t*)heap_caps_aligned_calloc(elv::SLOT_ALIGN, 1, (elv::slot_bytes(W, H) + 63) & ~63,
-                                              MALLOC_CAP_SPIRAM);
-    ok &= slot != nullptr;
+    const size_t bytes = (elv::slot_bytes(W, H) + 63) & ~63;
+    slot = (uint8_t*)heap_caps_aligned_calloc(elv::SLOT_ALIGN, 1, bytes, MALLOC_CAP_SPIRAM);
+    if (!slot) return false;
+    esp_cache_msync(slot, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
   }
   return ok;
 }
@@ -230,11 +202,8 @@ static bool allocate_video() {
 static void bench_task_main(void*) {
   video_file = map_partition("video");
   audio_file = map_partition("audio");
-  const bool has_video = video_file.has_magic("ELV3") || video_file.has_magic("ELV4"), has_audio = audio_file.has_magic("ELA1");
+  const bool has_video = video_file.has_magic("ELV5"), has_audio = audio_file.has_magic("ELA1");
   audio_task.finished = xSemaphoreCreateBinary();
-#ifdef ELV_ROW_WORKER
-  xTaskCreatePinnedToCore(row_task, "row", 4096, nullptr, 15, &row_task_handle, 0);
-#endif
 
   if (has_video) {
     if (!allocate_video()) {
@@ -242,27 +211,22 @@ static void bench_task_main(void*) {
       vTaskDelete(nullptr);
       return;
     }
-    uint32_t single_hash = measure_video("1 video, one core", false);
-#ifdef ELV_ROW_WORKER
-    uint32_t worker_hash = measure_video("2 video, two cores", true);
-    printf("video hashes %s\n", single_hash == worker_hash ? "MATCH" : "DIFFER: row worker bug");
-#else
-    (void)single_hash;
-#endif
+    tile_dma.init();
+    measure_video("1 video");
   } else {
-    printf("no ELV3 or ELV4 file in the video partition\n");
+    printf("no ELV5 file in the video partition\n");
   }
 
   if (has_audio) {
-    start_audio("3 audio", false);
+    start_audio("2 audio", false);
     wait_audio();
   } else {
     printf("no ELA1 in the audio partition\n");
   }
 
   if (has_video && has_audio) {
-    start_audio("4 audio (with video)", true);
-    measure_video("4 video (with audio)", true);
+    start_audio("3 audio (with video)", true);
+    measure_video("3 video (with audio)");
     audio_task.stop = true;
     wait_audio();
   }

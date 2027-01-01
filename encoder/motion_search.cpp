@@ -171,10 +171,61 @@ static const SearchBlock& search_block(int k) {
   return blocks[k];
 }
 
+// Visit the tiles of a block's prediction windows (elv_tiles.h): visit(stamp)
+template <class F>
+void FrameEncoder::each_tile(const MotionInfo& motion, int x, int y, int w, int h, F visit) {
+  const int cols = W / 16, luma_tiles = cols * (H / 4), all = luma_tiles + cols * ((H / 2 + 3) / 4);
+  for (int l = first_list(motion); l <= last_list(motion); l++) {
+    const int mvx = motion.mv[l][0], mvy = motion.mv[l][1];
+    int* stamps = &tile_stamp[refs[1] == refs[0] ? 0 : l * all];
+    auto window = [&](int x0, int x1, int y0, int y1, int rows) {  // x in bytes; x1, y1 inclusive
+      for (int ty = clamp_to(y0, rows) >> 2; ty <= clamp_to(y1, rows) >> 2; ty++)
+        for (int tx = clamp_to(x0, W) >> 4; tx <= clamp_to(x1, W) >> 4; tx++) visit(stamps[ty * cols + tx]);
+    };
+    const int lx = x + (mvx >> 2), ly = y + (mvy >> 2), cx = (x / 2 + (mvx >> 3)) * 2, cy = y / 2 + (mvy >> 3);
+    window(lx - (mvx & 3 ? 2 : 0), lx + w - 1 + (mvx & 3 ? 3 : 0), ly - (mvy & 3 ? 2 : 0), ly + h - 1 + (mvy & 3 ? 3 : 0), H);
+    stamps += luma_tiles;
+    window(cx, cx + w - 1 + (mvx & 7 ? 2 : 0), cy, cy + h / 2 - 1 + (mvy & 7 ? 1 : 0), H / 2);
+  }
+}
+
+// Cost of bringing a block's reference pixels to internal RAM. The decoder still has those of the block before it.
+double FrameEncoder::cycles_fetch(const MotionInfo& motion, int x, int y, int w, int h) {
+  if (!cost_model.tile) return 0;
+  const int row_start = y / 16 * codec.mbw + 1, oldest = std::max(row_start, row_start + x / 16 - 2);
+  const MotionInfo* m = motion_at(x / 16, y / 16);
+  int tiles = 0;
+  each_tile(motion, x, y, w, h, [&](int& stamp) { tiles += stamp < oldest || stamp >= row_start + codec.mbw; });
+  // A block with the motion of the MB on the left is predicted together with it.
+  const bool joined = h == 16 && x && same_motion(m[-1], motion) && same_motion(m[-2], motion) &&
+                      same_motion(m[mi_stride - 1], motion) && same_motion(m[mi_stride - 2], motion);
+  return tiles * cost_model.tile + (joined ? 0 : 2 * (last_list(motion) - first_list(motion) + 1) * cost_model.patch);
+}
+
+double FrameEncoder::cycles_fetch(const MotionInfo* motion, int mx, int my) {
+  const int x = mx * 16, y = my * 16;
+  if (same_motion(motion[0], motion[1]) && same_motion(motion[0], motion[2]) && same_motion(motion[0], motion[3]))
+    return cycles_fetch(motion[0], x, y, 16, 16);
+  double sum = 0;
+  for (int by = 0; by < 2; by++) {
+    const MotionInfo* row = motion + by * 2;
+    if (same_motion(row[0], row[1])) sum += cycles_fetch(row[0], x, y + by * 8, 16, 8);
+    else for (int bx = 0; bx < 2; bx++) sum += cycles_fetch(row[bx], x + bx * 8, y + by * 8, 8, 8);
+  }
+  return sum;
+}
+
+void FrameEncoder::mark_tiles(const MotionInfo* motion, int mx, int my) {
+  if (!cost_model.tile) return;
+  const int now = my * codec.mbw + mx + 1;
+  for (int i = 0; i < 4; i++)
+    each_tile(motion[i], mx * 16 + (i & 1) * 8, my * 16 + (i >> 1) * 8, 8, 8, [&](int& stamp) { stamp = now; });
+}
+
 void FrameEncoder::add_candidate(InterCandidate& candidate, int mx, int my, MotionInfo* m) {
   predict_luma(candidate.motion, mx, my, candidate.luma);
   candidate.bits = header_bits(candidate, mx, my, m);
-  candidate.cycles = cycles_prediction(candidate.motion);
+  candidate.cycles = cycles_prediction(candidate.motion) + cycles_fetch(candidate.motion, mx, my);
   candidate.satd = satd(source_at(0, mx, my), W, candidate.luma, 16, 16, 16);
   candidate.cost = candidate.satd + sqrt_lambda * candidate.bits + float(cycle_lambda / lambda * sqrt_lambda * candidate.cycles);
   candidate_count++;

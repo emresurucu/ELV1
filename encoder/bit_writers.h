@@ -16,6 +16,30 @@ struct BitEstimator {
   void bypass(int) { bits += 1; }
 };
 
+// Keeps the bits, with their models as they were, to be written later in another order.
+struct BitRecorder {
+  struct Bit {
+    BitModel model;
+    u8 value, is_bypass;
+  };
+  vector<Bit> bits;
+
+  void bit(BitModel& model, int value) {
+    bits.push_back({model, u8(value != 0), 0});
+    if (value) adapt_to_one(model);
+    else       adapt_to_zero(model);
+  }
+  void bypass(int value) { bits.push_back({BitModel(), u8(value != 0), 1}); }
+  template <class Writer>
+  void replay(Writer& w) {
+    for (Bit& b : bits) {
+      if (b.is_bypass) w.bypass(b.value);
+      else             w.bit(b.model, b.value);
+    }
+    bits.clear();
+  }
+};
+
 struct RangeEncoder {
   vector<u8> out;
   uint64_t low = 0;
@@ -42,7 +66,7 @@ struct RangeEncoder {
     }
   }
   void bit(BitModel& model, int value) {
-    uint32_t bound = (range >> 12) * prob_zero12(model);
+    uint32_t bound = zero_bound(range, model);
     if (!value) {
       range = bound;
       adapt_to_zero(model);

@@ -69,50 +69,6 @@ def average(a, b, one_reg):
     """
 
 
-# ---- Source fetch -------------------------------------------------------------------------------
-
-function("elv_pie_fetch32", "(dst, src, src_stride, h, k): unaligned 32 pixels -> intermediate buffer", """
-    addi a7, a6, 64
-    ee.vld.128.ip q7, a7, 0
-    addi a4, a4, -32
-    loopgtz a5, 1f
-    ee.ld.128.usar.ip q0, a3, 16
-    ee.vld.128.ip q1, a3, 16
-    ee.vld.128.xp q2, a3, a4
-    ee.src.q q3, q0, q1
-    ee.xorq q3, q3, q7
-    ee.src.q q4, q1, q2
-    ee.vst.128.ip q3, a2, 16
-    ee.xorq q4, q4, q7
-    ee.vst.128.ip q4, a2, 16
-    1:
-""")
-
-function("elv_pie_fetch16", "(dst, src, src_stride, h, k): unaligned 16 pixels -> intermediate buffer", """
-    addi a7, a6, 64
-    ee.vld.128.ip q7, a7, 0
-    addi a4, a4, -16
-    loopgtz a5, 1f
-    ee.ld.128.usar.ip q0, a3, 16
-    ee.vld.128.xp q1, a3, a4
-    ee.src.q q3, q0, q1
-    ee.xorq q3, q3, q7
-    ee.vst.128.ip q3, a2, 32
-    1:
-""")
-
-for width in (16, 8):
-    function(f"elv_pie_copy{width}",
-             f"(dst, src, src_stride, dst_stride, h): {width}-pixel wide copy from unaligned source", f"""
-        addi a4, a4, -16
-        loopgtz a6, 1f
-        ee.ld.128.usar.ip q0, a3, 16
-        ee.vld.128.xp q1, a3, a4
-        ee.src.q q2, q0, q1
-        {store_row(width, "q2", "a5")}
-        1:
-    """)
-
 # ---- Luma: horizontal half/quarter pixel ----------------------------------------------------------
 # {1,-5,20,20,-5,1} filter: the q1:q0 window is shifted by one pixel at each step (srci.2q).
 # At quarter positions, the full pixel to average is saved to q2 when the window reaches it.
@@ -150,17 +106,6 @@ for quarter in (1, 2, 3):
     """)
 
 # ---- Kernels writing to dst ---------------------------------------------------------------------
-
-function("elv_pie_copy32a", "(dst, src, src_stride, dst_stride, h): 32-pixel wide copy, both 16-byte aligned", """
-    addi a4, a4, -16
-    addi a5, a5, -16
-    loopgtz a6, 1f
-    ee.vld.128.ip q0, a3, 16
-    ee.vld.128.xp q1, a3, a4
-    ee.vst.128.ip q0, a2, 16
-    ee.vst.128.xp q1, a2, a5
-    1:
-""")
 
 for width in (16, 8):
     store = store_row(width, "q0", "a4")
@@ -242,41 +187,6 @@ for width in (16, 8):
 
 # ---- Chroma bilinear ------------------------------------------------------------------------------
 # ck (PIE_CHROMA_COEF[frac]): [8-frac] x16, [frac] x16, [4] x16 (rounding), [0x80] x16
-
-function("elv_pie_ch", "(dst, src, h, ck): horizontal chroma, intermediate -> intermediate", """
-    ee.vld.128.ip q5, a5, 16
-    ee.vld.128.ip q6, a5, 16
-    ee.vld.128.ip q4, a5, 16
-    movi.n a7, 3
-    loopgtz a4, 1f
-    ee.vld.128.ip q0, a3, 32
-    ee.mov.s8.qacc q4
-    ee.vmulas.s8.qacc q0, q5
-    ee.srci.2q q1, q0, 0
-    ee.vmulas.s8.qacc q0, q6
-    ee.srcmb.s8.qacc q0, a7, 0
-    ee.vst.128.ip q0, a2, 32
-    1:
-""")
-
-function("elv_pie_cv8", "(dst, src, dst_stride, h, ck): vertical chroma, intermediate -> 8 pixels", """
-    ee.vld.128.ip q5, a6, 16
-    ee.vld.128.ip q6, a6, 16
-    ee.vld.128.ip q4, a6, 16
-    ee.vld.128.ip q7, a6, 16
-    movi.n a7, 3
-    ee.vld.128.ip q0, a3, 32
-    loopgtz a5, 1f
-    ee.vld.128.ip q1, a3, 32
-    ee.mov.s8.qacc q4
-    ee.vmulas.s8.qacc q0, q5
-    ee.vmulas.s8.qacc q1, q6
-    mv.qr q0, q1
-    ee.srcmb.s8.qacc q2, a7, 0
-    ee.xorq q2, q2, q7
-    ee.vst.l.64.xp q2, a2, a4
-    1:
-""")
 
 # ---- Inverse DCT --------------------------------------------------------------------------------
 # Matrix form of HalfIdct in elv.h. Intermediate rounding is only in r0..r7 of the 16-point odd half;
@@ -633,6 +543,147 @@ function("elv_pie_dbv16", "(first, second, stride, params, tc, scratch): filter 
     ee.vst.128.ip q2, a7, -16
     {store_rows}
     2:
+""")
+
+# ---- Tiles in internal RAM ------------------------------------------------------------------------
+# tiles: 16-bit offsets from `memory` (a4). window (a7): bits 0-3 first byte, 4-5 first row, 8-15 table bytes per strip
+
+def tile_addresses(cols):
+    regs = ["a8", "a9", "a10"][:cols]
+    return "\n".join([f"l16ui {r}, a3, {2 * i}" for i, r in enumerate(regs)] + ["add a3, a3, a12"] +
+                     [f"add {r}, {r}, a11" for r in regs])
+
+for width in (32, 16):
+    cols = width // 16 + 1
+    row = "".join(f"ee.vld.128.ip q{i}, a{8 + i}, 16\n" for i in range(cols))
+    row += "".join(f"ee.src.q q{3 + i}, q{i}, q{i + 1}\n" for i in range(cols - 1))
+    row += "".join(f"ee.xorq q{3 + i}, q{3 + i}, q7\n" for i in range(cols - 1))
+    row += ("ee.vst.128.ip q3, a2, 16\nee.vst.128.ip q4, a2, 16\n" if width == 32 else "ee.vst.128.ip q3, a2, 32\n")
+    function(f"elv_pie_tfetch{width}", f"(dst, tiles, memory, strips, k, window): {width} bytes of whole tiles -> intermediate buffer", f"""
+        wur.sar_byte a7
+        extui a12, a7, 8, 8
+        addi a6, a6, 64
+        ee.vld.128.ip q7, a6, 0
+        mov.n a11, a4
+        loopgtz a5, 1f
+        {tile_addresses(cols)}
+        {row * 4}
+        1:
+    """)
+
+for width in (16, 8):
+    function(f"elv_pie_tcopy{width}", f"(dst, tiles, memory, h, dst_stride, window): copy {width} bytes wide", f"""
+        wur.sar_byte a7
+        extui a12, a7, 8, 8
+        extui a7, a7, 4, 2
+        slli a11, a7, 4
+        add a11, a11, a4
+        movi.n a13, 4
+        sub a7, a13, a7
+        3:
+        {tile_addresses(2)}
+        mov.n a11, a4
+        minu a7, a7, a5
+        sub a5, a5, a7
+        loopgtz a7, 1f
+        ee.vld.128.ip q0, a8, 16
+        ee.vld.128.ip q1, a9, 16
+        ee.src.q q2, q0, q1
+        {store_row(width, "q2", "a6")}
+        1:
+        movi.n a7, 4
+        bnez a5, 3b
+    """)
+
+function("elv_pie_tile_y", "(dst, src, stride, n): n * 16 x 4 pixels -> tiles", """
+    slli a6, a4, 1
+    add a6, a6, a4
+    addi a7, a6, -16
+    movi.n a6, 0
+    sub a7, a6, a7
+    loopgtz a5, 1f
+    ee.vld.128.xp q0, a3, a4
+    ee.vld.128.xp q1, a3, a4
+    ee.vld.128.xp q2, a3, a4
+    ee.vld.128.xp q3, a3, a7
+    ee.vst.128.ip q0, a2, 16
+    ee.vst.128.ip q1, a2, 16
+    ee.vst.128.ip q2, a2, 16
+    ee.vst.128.ip q3, a2, 16
+    1:
+""")
+function("elv_pie_tile_uv", "(dst, u, v, stride, n): n * 8 x 4 pixels of U and V -> tiles", """
+    slli a7, a5, 1
+    add a7, a7, a5
+    addi a8, a7, -8
+    movi.n a7, 0
+    sub a7, a7, a8
+    loopgtz a6, 1f
+""" + "".join(f"""
+    ee.vld.l.64.xp q0, a3, {step}
+    ee.vld.l.64.xp q1, a4, {step}
+    ee.vzip.8 q0, q1
+    ee.vst.128.ip q0, a2, 16
+""" for step in ("a5", "a5", "a5", "a7")) + """
+    1:
+""")
+
+function("elv_pie_uvh", "(dst, src, h, ck): horizontal filter on interleaved chroma, intermediate -> intermediate", """
+    ee.vld.128.ip q5, a5, 16
+    ee.vld.128.ip q6, a5, 16
+    ee.vld.128.ip q4, a5, 16
+    movi.n a7, 3
+    loopgtz a4, 1f
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.mov.s8.qacc q4
+    ee.vmulas.s8.qacc q0, q5
+    ee.srci.2q q1, q0, 1
+    ee.vmulas.s8.qacc q0, q6
+    ee.srcmb.s8.qacc q0, a7, 0
+    ee.vst.128.ip q0, a2, 32
+    1:
+""")
+UV_STORE = """
+    ee.vunzip.8 q2, q3
+    ee.vst.l.64.xp q2, a2, a5
+    ee.vst.l.64.xp q3, a3, a5
+"""
+for name, src, count, table, store, description in (
+        ("elv_pie_uvv16", "a3", "a5", "a6", "ee.vst.128.xp q2, a2, a4", "(dst, src, dst_stride, h, ck): vertical filter on interleaved chroma -> 16 bytes"),
+        ("elv_pie_uvv", "a4", "a6", "a7", UV_STORE, "(u, v, src, stride, h, ck): vertical filter on interleaved chroma -> U and V")):
+    function(name, description, f"""
+        ee.vld.128.ip q5, {table}, 16
+        ee.vld.128.ip q6, {table}, 16
+        ee.vld.128.ip q4, {table}, 16
+        ee.vld.128.ip q7, {table}, 16
+        movi.n a8, 3
+        ee.vld.128.ip q0, {src}, 32
+        loopgtz {count}, 1f
+        ee.vld.128.ip q1, {src}, 32
+        ee.mov.s8.qacc q4
+        ee.vmulas.s8.qacc q0, q5
+        ee.vmulas.s8.qacc q1, q6
+        mv.qr q0, q1
+        ee.srcmb.s8.qacc q2, a8, 0
+        ee.xorq q2, q2, q7
+        {store}
+        1:
+    """)
+function("elv_pie_uvout", "(u, v, src, stride, h, k): interleaved chroma, intermediate -> U and V", f"""
+    addi a7, a7, 64
+    ee.vld.128.ip q7, a7, 0
+    loopgtz a6, 1f
+    ee.vld.128.ip q2, a4, 32
+    ee.xorq q2, q2, q7
+    {UV_STORE}
+    1:
+""")
+function("elv_pie_uvsplit", "(u, v, src, stride, h): interleaved chroma, 16 bytes per row -> U and V", f"""
+    loopgtz a6, 1f
+    ee.vld.128.ip q2, a4, 16
+    {UV_STORE}
+    1:
 """)
 
 with open("elv_pie.S", "w") as f:

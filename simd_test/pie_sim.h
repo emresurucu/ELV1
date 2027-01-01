@@ -21,7 +21,7 @@ struct Vector {
 struct Instruction {
   int op;
   int reg[5];  // register numbers, in source text order
-  long imm;
+  long imm, imm2;
 };
 
 struct Function {
@@ -46,7 +46,7 @@ enum Op {
   // Lane split and merge
   ZIP8, UNZIP8, UNZIP16,
   // Scalar
-  ADDI, ADD, SUB, OR, SRLI, MOVI, MOVE, LOAD16U, STORE16, STORE8, MOVE_LANE32, BEQZ, LOOP, LABEL
+  ADDI, ADD, SUB, OR, SRLI, SLLI, MINU, EXTUI, SET_SAR_BYTE, BNEZ_BACK, MOVI, MOVE, LOAD16U, STORE16, STORE8, MOVE_LANE32, BEQZ, LOOP, LABEL
 };
 
 // Operand format: q = vector register, a = address register, i = immediate, l = label
@@ -100,6 +100,11 @@ static const std::map<std::string, OpInfo> MNEMONICS = {
   {"sub", {SUB, "aaa"}},
   {"or", {OR, "aaa"}},
   {"srli", {SRLI, "aai"}},
+  {"slli", {SLLI, "aai"}},
+  {"minu", {MINU, "aaa"}},
+  {"extui", {EXTUI, "aaij"}},
+  {"wur.sar_byte", {SET_SAR_BYTE, "a"}},
+  {"bnez", {BNEZ_BACK, "al"}},  // back to label 3
   {"l16ui", {LOAD16U, "aai"}},
   {"s16i", {STORE16, "aai"}},
   {"s8i", {STORE8, "aai"}},
@@ -148,6 +153,8 @@ static Instruction parse_instruction(const std::string& mnemonic, std::istringst
     if (!(operands >> text)) fail("missing operand:", line);
     if (kind == 'i') {
       ins.imm = atol(text.c_str());
+    } else if (kind == 'j') {
+      ins.imm2 = atol(text.c_str());
     } else if (kind != 'l') {
       if (text[0] != kind) fail("operand type error:", line);
       ins.reg[reg_count++] = atoi(text.c_str() + 1);
@@ -177,7 +184,7 @@ static void load(const char* path) {
     if (!(words >> first) || first[0] == '.' || first == "entry" || first == "retw.n") continue;
 
     if (first.back() == ':') {
-      if (isdigit(first[0])) {  // 1 = loop end, 2 = forward branch target
+      if (isdigit(first[0])) {  // 1 = loop end, 2 = forward branch target, 3 = backward
         Instruction label{};
         label.op = LABEL;
         label.imm = first[0] - '0';
@@ -459,6 +466,15 @@ static void call(const char* name, std::initializer_list<uint64_t> args) {
       case SUB:  a[r[0]] = a[r[1]] - a[r[2]]; break;
       case OR:   a[r[0]] = a[r[1]] | a[r[2]]; break;
       case SRLI: a[r[0]] = (uint32_t)a[r[1]] >> ins.imm; break;
+      case SLLI: a[r[0]] = (uint32_t)(a[r[1]] << ins.imm); break;
+      case MINU: a[r[0]] = std::min((uint32_t)a[r[1]], (uint32_t)a[r[2]]); break;
+      case EXTUI: a[r[0]] = (uint32_t)a[r[1]] >> ins.imm & ((1u << ins.imm2) - 1); break;
+      case SET_SAR_BYTE: sar_byte = a[r[0]] & 15; break;
+      case BNEZ_BACK:
+        if (!(uint32_t)a[r[0]]) break;
+        do pc--; while (code[pc].op != LABEL || code[pc].imm != 3);
+        time += 2;
+        break;
       case MOVI: a[r[0]] = ins.imm; break;
       case LOAD16U:
         if (a[r[1]] & 1) fail("unaligned load", name);

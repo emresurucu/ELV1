@@ -1,9 +1,9 @@
 // Decoder cycle model: the encoder uses it to predict how many cycles a choice will cost on the board.
 //
-// The BOARD coefficients are a linear fit to 2877 frames (800x448) measured on an ESP32-S3 (240 MHz, SIMD,
-// decoder running from internal RAM, screen and audio on); error is within +-10% for 90% of frames. The ratios
-// between the transform and motion kernels come from instruction counts in an Xtensa emulator. The deblocking
-// filter runs on the other core (ELV_ROW_WORKER), so its cost is zero.
+// The BOARD coefficients are a linear fit to 858 frames (800x448 and 800x320, q 20 to 28) measured on an ESP32-S3
+// (240 MHz, SIMD, PSRAM at 80 MHz, everything on one core, decoder running from internal RAM, no screen or audio);
+// error is within +-10% for 99% of frames. The ratios between the transform and motion kernels come from instruction
+// counts in an Xtensa emulator.
 // SCALAR (-scalar) is for the plain C++ decoder; not calibrated on the board.
 
 #pragma once
@@ -14,17 +14,18 @@ static const double CPI = 1.3;  // cycles per instruction, in kernel costs
 struct CostModel {
   double bit;                    // each bit of the bitstream
   double mb, mb_ref, mb_deblock; // per MB: constant, extra in non-I frames, extra if the filter is on
-  double coded_mb, intra_mb;     // extra for MBs with residual and intra MBs
+  double intra_mb;               // extra for intra MBs
   double motion, transform;      // multipliers for the kernel costs below
+  double tile, patch;            // each 64-byte tile read from PSRAM; each prediction window planned
 };
-static const CostModel BOARD = {79.6, 1175, 2263, 0, 265, 1627, 0.88, 0.25};
-static const CostModel SCALAR = {59.8, 4600, 1600, 1400, 0, 4490, 1, 1};
+static const CostModel BOARD = {54.8, 1019, 4, 827, 3024, 0.361, 0.917, 36, 355};
+static const CostModel SCALAR = {59.8, 4600, 1600, 1400, 4490, 1, 1, 0, 0};
 
 extern bool SIMD;
 extern CostModel cost_model;  // the model in use: BOARD unless -scalar
 
 // Inverse DCT cost of one transform block. It depends on how far nonzero coefficients are from the corner.
-static double cycles_transform(const int16_t* levels, int last, int log2n) {
+static inline double cycles_transform(const int16_t* levels, int last, int log2n) {
   // [4x4, 8x8, 16x16]
   static const double dc_only[3] = {153, 733, 2057};
   static const double low_freq[3] = {373, 1380, 5730};
@@ -60,7 +61,7 @@ static double cycles_transform(const int16_t* levels, int last, int log2n) {
 }
 
 // Motion compensation cost of a single-reference w x h luma block (with its chroma)
-static double cycles_motion(int mvx, int mvy, int w, int h) {
+static inline double cycles_motion(int mvx, int mvy, int w, int h) {
   const int luma_x = (mvx & 3) != 0, luma_y = (mvy & 3) != 0;
   const int chroma_x = (mvx & 7) != 0, chroma_y = (mvy & 7) != 0;
   const bool is_8x8 = w == 8 && h == 8;
@@ -85,7 +86,7 @@ static double cycles_motion(int mvx, int mvy, int w, int h) {
 }
 
 // Inter prediction cost of one MB; m = motion of the four 8x8s
-static double cycles_prediction(const MotionInfo* m) {
+static inline double cycles_prediction(const MotionInfo* m) {
   double sum = 0;
   const bool whole = same_motion(m[0], m[1]) && same_motion(m[0], m[2]) && same_motion(m[0], m[3]);
   const int size = whole ? 16 : 8;
@@ -99,18 +100,12 @@ static double cycles_prediction(const MotionInfo* m) {
   return sum * cost_model.motion;
 }
 
-// What a 32x32 block saves for each of its two MB rows, compared with separate MBs of the same motion. Most of the
-// prediction is not cheaper: neighbors with equal motion are predicted together anyway. Instruction counts in the
-// emulator give 60 to 260, by scene; not timed on the board.
-static const double CYCLES_SAVED_BLOCK32 = CPI * 150;
-
 // Cost of one MB excluding the bitstream and per-frame constant
 template <class MbChoice>
-static double cycles_macroblock(const MbChoice& mb) {
+static inline double cycles_macroblock(const MbChoice& mb) {
   double sum = mb.intra ? cost_model.intra_mb : cycles_prediction(mb.motion);
   if (mb.skip) return sum;
 
-  sum += cost_model.coded_mb;
   const int log2n = 4 - mb.tx;
   for (int k = 0; k < (1 << (2 * mb.tx)); k++)
     if (mb.last[k] >= 0) sum += cycles_transform(mb.levels + (k << (2 * log2n)), mb.last[k], log2n);
@@ -120,7 +115,7 @@ static double cycles_macroblock(const MbChoice& mb) {
 }
 
 // Frame cost independent of MB contents
-static double cycles_frame(size_t bytes, int type, int deblock, int mb_count) {
+static inline double cycles_frame(size_t bytes, int type, int deblock, int mb_count) {
   return bytes * 8 * cost_model.bit +
          mb_count * (cost_model.mb + (type == FRAME_I ? 0 : cost_model.mb_ref) + (deblock ? cost_model.mb_deblock : 0));
 }

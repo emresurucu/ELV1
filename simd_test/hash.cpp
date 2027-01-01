@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
   file.resize(fread(file.data(), 1, file.size(), f) + 16);
   elv::FileHeader header;
   if (!elv::read_file_header(file.data(), header)) {
-    puts("not an ELV3 or ELV4 file");
+    puts("not an ELV5 file");
     return 1;
   }
   const int W = header.W, H = header.H, frame_count = header.frames;

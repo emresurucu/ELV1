@@ -17,11 +17,11 @@
 #include "ui.h"
 
 static const int LCD_TOTAL_W = LCD_W + 20, LCD_TOTAL_H = LCD_H + 20;  // including blanking
-static const int BOUNCE_LINES = 10;       // must be even and divide LCD_H
+static const int BOUNCE_LINES = 8;  // one row of chroma tiles (elv_tiles.h); must divide LCD_H
 static DRAM_ATTR MemoryDma screen_dma;
 
 // yuv_rgb565.S: BT.601, 16-235 range
-extern "C" void yuv_chroma_line(int8_t* out, const uint8_t* u, const uint8_t* v, int n, const void* k);
+extern "C" void yuv_chroma_line(int8_t* out, const uint8_t* uv, int n, const void* k);
 extern "C" void yuv_rgb_line(uint16_t* out, const uint8_t* y, const int8_t* chroma, int n, const void* k);
 
 #define REPEAT4(v) (int8_t)(v), (int8_t)(v), (int8_t)(v), (int8_t)(v)
@@ -33,9 +33,9 @@ static DRAM_ATTR const int8_t YUV_CONST[11][16] ELV_ALIGN16 = {
 
 // Video lines within BOUNCE_LINES panel lines. While one is converted, DMA fetches the next.
 struct Strip {
-  uint8_t* data;  // Y, U, V
+  uint8_t* data;  // two rows of luma tiles, one of chroma tiles
   const uint8_t* pixels;
-  int first, rows;  // first video line (even) and count
+  int first, rows;  // first video line and count: BOUNCE_LINES, or 0 outside the video
 };
 static Strip strips[2];
 static int next_strip;  // strip next in turn, fetched or being fetched
@@ -47,10 +47,8 @@ static void IRAM_ATTR fetch_strip(const uint8_t* pixels, int first, int rows) {
   strip.first = first;
   strip.rows = rows;
   if (!pixels || rows <= 0) return;
-  const uint8_t* chroma = pixels + W * H + first / 2 * (W / 2);
   screen_dma.add(strip.data, pixels + first * W, rows * W);
-  screen_dma.add(strip.data + rows * W, chroma, rows / 2 * (W / 2));
-  screen_dma.add(strip.data + rows * W * 5 / 4, chroma + W * H / 4, rows / 2 * (W / 2));
+  screen_dma.add(strip.data + rows * W, pixels + W * H + first / 2 * W, rows / 2 * W);
   screen_dma.start();
 }
 
@@ -61,11 +59,9 @@ static void IRAM_ATTR convert_two_lines(const Strip& strip, int y, uint16_t* out
   // are 4-byte aligned; writing straight into them would shift the strips sideways.
   static uint16_t line[elv::MAXW] ELV_ALIGN16;
   const int W = video_w;
-  const uint8_t* u = strip.data + strip.rows * W + y / 2 * (W / 2);
-  const uint8_t* v = u + strip.rows * W / 4;
-  yuv_chroma_line(chroma, u, v, (W + 16) / 32, YUV_CONST);
+  yuv_chroma_line(chroma, strip.data + strip.rows * W + y / 2 * 16, (W + 16) / 32, YUV_CONST);
   for (int k = 0; k < 2; k++) {
-    yuv_rgb_line(line, strip.data + (y + k) * W, chroma, W / 16, YUV_CONST);
+    yuv_rgb_line(line, strip.data + (y >> 2) * 4 * W + ((y + k) & 3) * 16, chroma, W / 16, YUV_CONST);
     memcpy(out + k * LCD_W, line, W * 2);
   }
 }
@@ -105,9 +101,10 @@ static void advance_frame() {
   next_due = (stalled_frame == next ? now : next_due) + period;
 }
 
-// Start fetching the video lines within the BOUNCE_LINES panel lines starting at first_line.
+// Start fetching the video lines within the BOUNCE_LINES panel lines starting at first_line. LCD_H and video_h are
+// multiples of 16, so the video starts at a multiple of 8 lines and a strip is always whole tiles.
 static void IRAM_ATTR fetch_lines(int first_line) {
-  const int top = (LCD_H - video_h) / 2 & ~1;
+  const int top = (LCD_H - video_h) / 2;
   const int first = first_line > top ? first_line - top : 0;
   const int end = first_line + BOUNCE_LINES - top < video_h ? first_line + BOUNCE_LINES - top : video_h;
   fetch_strip(shown_pixels, first, end - first);
@@ -117,7 +114,7 @@ static void IRAM_ATTR fetch_lines(int first_line) {
 // Returns the cycles spent waiting for the DMA that fetches the video lines.
 static uint32_t IRAM_ATTR fill_bounce(uint16_t* out, int first_pixel) {
   const int first_line = first_pixel / LCD_W;
-  const int top = (LCD_H - video_h) / 2 & ~1, left = (LCD_W - video_w) / 2;
+  const int top = (LCD_H - video_h) / 2, left = (LCD_W - video_w) / 2;
   const int right = LCD_W - left - video_w;
   if (first_pixel == 0) {
     advance_frame();
@@ -229,7 +226,7 @@ void init_screen() {
 
 bool init_screen_buffers() {
   for (auto& strip : strips) {
-    strip.data = (uint8_t*)heap_caps_aligned_alloc(16, video_w * BOUNCE_LINES * 3 / 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    strip.data = (uint8_t*)heap_caps_aligned_alloc(16, video_w * BOUNCE_LINES * 3 / 2 + elv::TILE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     if (!strip.data) return false;
   }
   screen_dma.init();

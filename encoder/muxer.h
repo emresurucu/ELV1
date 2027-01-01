@@ -75,7 +75,6 @@ class Muxer {
         while (next < frames.size() && frames[next].type != FRAME_I) next++;
         begin_group(disp, frame_count + (next < frames.size() ? frames[next].disp : count));
       }
-      any_block32_ |= frame.has_block32;
       const size_t size = frame.payload.size();
       const u8 header[HDR] = {  // fields: Decoder::peek
         u8(size), u8(size >> 8), u8(size >> 16), u8(frame.type | frame.deblock << 2 | frame.has_block32 << 5), u8(frame.qp),
@@ -94,7 +93,7 @@ class Muxer {
 
   bool close() {
     u8 header[FILE_HDR] = {
-      'E', 'L', 'V', u8(any_block32_ ? '4' : '3'), u8(W_), u8(W_ >> 8), u8(H_), u8(H_ >> 8),
+      'E', 'L', 'V', '5', u8(W_), u8(W_ >> 8), u8(H_), u8(H_ >> 8),
       u8(frame_rate.num), u8(frame_rate.num >> 8), u8(frame_rate.den), u8(frame_rate.den >> 8),
     };
     put_u32(header + 12, frame_count);
@@ -164,7 +163,7 @@ class Muxer {
 
   FILE* file_ = nullptr;
   int W_ = 0, H_ = 0;
-  bool ok_ = true, any_block32_ = false;
+  bool ok_ = true;
   vector<u8> index_;
   double clock_ = 0;
   std::array<int, NREF> slot_display_;

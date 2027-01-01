@@ -14,7 +14,7 @@ struct Options {
   double tick_cycles = 0;              // -tick budget per frame; 0 = 90% of one core (240 MHz)
   int key_interval = 240;              // -k    largest distance between two I frames
   int min_key_interval = 8;            //       avoids back-to-back expensive I frames on flashes and fast transitions
-  bool block32 = true;                 // -b32  0 = no 32x32 blocks: the file also plays on decoders that lack them
+  bool block32 = true;                 // -b32  0 = no 32x32 blocks
   int gop = 16;                        // -g    largest mini-GOP; 16 is used only where little changes, else 8
   float lambda_scale = 0.11f;          // -l
   float lambda_b = 1.25f;              // -lb   lambda multiplier for B frames

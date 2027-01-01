@@ -284,7 +284,7 @@ void FrameEncoder::try_intra(MbChoice& best, int mx, int my, MotionInfo* m) {
   choice.intra = true;
   write_header(e, choice, mx, my, m);
   choice.cost = luma_cost + chroma_cost + lambda * e.bits +
-                cycle_lambda * (cost_model.coded_mb + cost_model.intra_mb);
+                cycle_lambda * cost_model.intra_mb;
   for (auto& motion : choice.motion) motion.ref = REF_INTRA;
   if (choice.cost < best.cost) best = choice;
 }

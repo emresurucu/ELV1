@@ -40,7 +40,7 @@ struct MbChoice {
 struct BlockPosition {
   int x, y;
 };
-static BlockPosition block_position(int tx, int k) {
+static inline BlockPosition block_position(int tx, int k) {
   if (tx == 2) return {(k >> 2 & 1) * 8 + (k & 1) * 4, (k >> 3) * 8 + (k >> 1 & 1) * 4};
   return {(k & 1) * 8, (k >> 1) * 8};
 }
@@ -129,9 +129,16 @@ struct FrameEncoder {
   float sqrt_lambda;        // price of a bit in SAD/SATD terms
   double cycle_lambda = 0;  // price of a cycle in SSE terms
   Contexts* c;
-  RangeEncoder rc;
+  // The headers of an MB row go into the bitstream before the residual of the row above it, so that the decoder
+  // knows early which pixels of the reference frames it will need.
+  struct RowBits {
+    BitRecorder header, residual;
+  };
+  vector<RowBits> row_bits;
   const Picture* refs[2];
-  RefPic ref_planes[2];
+  struct {
+    const u8* plane[3];  // Y, U, V
+  } ref_planes[2];
   CoarseMotion::Field coarse[2];
   MotionCostCache sad_cache[2], satd_cache[2], bi_cache;
   float cycle_cost[4][64];  // motion_cost_table
@@ -147,6 +154,7 @@ struct FrameEncoder {
   vector<MbChoice> chosen;           // per MB column: choice made ahead of writing it...
   vector<char> is_chosen;            // ...if there is one
   vector<MbChoice> block32_lower;    // the same for the lower MBs of 32x32 blocks
+  vector<int> tile_stamp;            // per tile of the reference frames: the last MB that used it, from 1
   double cycles = 0;
   float inter_estimate = 0;          // preliminary SATD-scale cost of the MB's best inter candidate
 
@@ -243,6 +251,11 @@ struct FrameEncoder {
   bool encode_block32_row(int mx, int my);
 
   // motion_search.cpp
+  template <class F>
+  void each_tile(const MotionInfo& motion, int x, int y, int w, int h, F visit);
+  double cycles_fetch(const MotionInfo& motion, int x, int y, int w, int h);
+  double cycles_fetch(const MotionInfo* motion, int mx, int my);
+  void mark_tiles(const MotionInfo* motion, int mx, int my);
   void predict_luma(const MotionInfo* m, int mx, int my, u8* out);
   void predict_chroma(const MotionInfo* m, int mx, int my, u8* U, u8* V);
   Mv clamp_mv(int x, int y, int w, int h, Mv mv) const;

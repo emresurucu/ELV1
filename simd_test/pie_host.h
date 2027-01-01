@@ -1,5 +1,5 @@
 // On PC, routes elv_pie_* calls to the interpreter (pie_sim.h).
-// Declarations are in decoder/elv.h; arguments go to registers starting at a2 in the same order.
+// Declarations are in decoder/elv_motion.h and elv_tiles.h; arguments go to registers starting at a2 in the same order.
 #include "pie_sim.h"
 
 #define PTR(x) (uint64_t)(uintptr_t)(x)
@@ -12,8 +12,6 @@ extern "C" {
   void name(void* dst, const void* src, int stride, int h, const void* k) {   \
     pie::call(#name, {PTR(dst), PTR(src), INT(stride), INT(h), PTR(k)});      \
   }
-ELV_HOST_KERNEL(elv_pie_fetch32)
-ELV_HOST_KERNEL(elv_pie_fetch16)
 ELV_HOST_KERNEL(elv_pie_out16)
 ELV_HOST_KERNEL(elv_pie_out8)
 ELV_HOST_KERNEL(elv_pie_v1_16)
@@ -24,16 +22,6 @@ ELV_HOST_KERNEL(elv_pie_v2_8)
 ELV_HOST_KERNEL(elv_pie_v3_8)
 ELV_HOST_KERNEL(elv_pie_avg16)
 ELV_HOST_KERNEL(elv_pie_avg8)
-ELV_HOST_KERNEL(elv_pie_cv8)
-
-// (dst, src, src_stride, dst_stride, h)
-#define ELV_HOST_COPY(name)                                                             \
-  void name(void* dst, const void* src, int src_stride, int dst_stride, int h) {        \
-    pie::call(#name, {PTR(dst), PTR(src), INT(src_stride), INT(dst_stride), INT(h)});   \
-  }
-ELV_HOST_COPY(elv_pie_copy16)
-ELV_HOST_COPY(elv_pie_copy8)
-ELV_HOST_COPY(elv_pie_copy32a)
 
 // (dst, src, h, k)
 #define ELV_HOST_HORIZONTAL(name)                             \
@@ -43,7 +31,6 @@ ELV_HOST_COPY(elv_pie_copy32a)
 ELV_HOST_HORIZONTAL(elv_pie_h1)
 ELV_HOST_HORIZONTAL(elv_pie_h2)
 ELV_HOST_HORIZONTAL(elv_pie_h3)
-ELV_HOST_HORIZONTAL(elv_pie_ch)
 
 // (dst, stride, h, two_halves, k)
 #define ELV_HOST_DC(name)                                                                   \
@@ -83,6 +70,30 @@ void elv_pie_dbv16(void* first, void* second, int stride, const void* params, co
 
 void elv_pie_blk64(void* dst, const void* src, int n) {
   pie::call("elv_pie_blk64", {PTR(dst), PTR(src), INT(n)});
+}
+
+void elv_pie_tile_y(void* dst, const void* src, int stride, int n) { pie::call("elv_pie_tile_y", {PTR(dst), PTR(src), INT(stride), INT(n)}); }
+void elv_pie_tile_uv(void* dst, const void* u, const void* v, int stride, int n) {
+  pie::call("elv_pie_tile_uv", {PTR(dst), PTR(u), PTR(v), INT(stride), INT(n)});
+}
+#define ELV_HOST_TILES(name, type)                                                                                  \
+  void name(void* dst, const void* tiles, const void* memory, int n, type k, int window) {                          \
+    pie::call(#name, {PTR(dst), PTR(tiles), PTR(memory), INT(n), (uint64_t)(intptr_t)k, INT(window)});              \
+  }
+ELV_HOST_TILES(elv_pie_tfetch32, const void*)
+ELV_HOST_TILES(elv_pie_tfetch16, const void*)
+ELV_HOST_TILES(elv_pie_tcopy16, int)
+ELV_HOST_TILES(elv_pie_tcopy8, int)
+ELV_HOST_HORIZONTAL(elv_pie_uvh)
+ELV_HOST_KERNEL(elv_pie_uvv16)
+void elv_pie_uvv(void* u, void* v, const void* src, int stride, int h, const void* ck) {
+  pie::call("elv_pie_uvv", {PTR(u), PTR(v), PTR(src), INT(stride), INT(h), PTR(ck)});
+}
+void elv_pie_uvout(void* u, void* v, const void* src, int stride, int h, const void* k) {
+  pie::call("elv_pie_uvout", {PTR(u), PTR(v), PTR(src), INT(stride), INT(h), PTR(k)});
+}
+void elv_pie_uvsplit(void* u, void* v, const void* src, int stride, int h) {
+  pie::call("elv_pie_uvsplit", {PTR(u), PTR(v), PTR(src), INT(stride), INT(h)});
 }
 
 }  // extern "C"

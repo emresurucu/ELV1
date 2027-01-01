@@ -16,7 +16,7 @@ void check_audio_length(const Muxer& muxer) {
   if (fabs(audio - video) > 0.5) printf("WARNING: audio and video durations differ by %.2f s\n", audio - video);
 }
 
-// Join .elv files without re-encoding. Old ELV1 and ELV2 files are also converted to ELV3; ELV4 stays as it is.
+// Join .elv files without re-encoding.
 // Audio is given with -audio; with a single input and no -audio, the input's audio is kept.
 int join_files() {
   Muxer muxer;
@@ -25,15 +25,9 @@ int join_files() {
   for (auto& path : opt.inputs) {
     vector<u8> data;
     read_file(path, data);
-    if (data.size() > 4 && !memcmp(data.data(), "ELV2", 4)) data[3] = '3';  // only difference is the missing group headers
-    const bool old = data.size() > 16 && !memcmp(data.data(), "ELV1", 4);
     FileHeader header;
-    if (old) {
-      const u8* b = data.data();
-      header = {b[4] | b[5] << 8, b[6] | b[7] << 8, b[8] | b[9] << 8, b[10] | b[11] << 8,
-                uint32_t(b[12] | b[13] << 8 | b[14] << 16)};
-    } else if (data.size() < FILE_HDR || !read_file_header(data.data(), header)) {
-      printf("%s: not an ELV file\n", path.c_str());
+    if (data.size() < FILE_HDR || !read_file_header(data.data(), header)) {
+      printf("%s: not an ELV5 file (older files must be encoded again)\n", path.c_str());
       return 1;
     }
     if (!W) {
@@ -60,30 +54,29 @@ int join_files() {
       muxer.audio.skip = header.audio_skip;
     }
     vector<EncodedFrame> frames;
-    const size_t header_size = old ? 8 : HDR;
-    size_t pos = old ? 16 : FILE_HDR;
+    size_t pos = FILE_HDR;
     for (uint32_t i = 0; i < header.frames; i++) {
       const size_t frame_pos = skip_group_header(data.data() + pos, data.size() - pos) - data.data();
       if (keep_audio && frame_pos > pos) muxer.audio.add(data.data() + pos + GROUP_HDR, frame_pos - pos - GROUP_HDR);
       pos = frame_pos;
       const u8* b = data.data() + pos;
-      const size_t size = pos + header_size <= data.size() ? b[0] | b[1] << 8 | b[2] << 16 : 0;
-      if (pos + header_size + size > data.size() || (!i && (b[3] & 3) != FRAME_I)) {
+      const size_t size = pos + HDR <= data.size() ? b[0] | b[1] << 8 | b[2] << 16 : 0;
+      if (pos + HDR + size > data.size() || (!i && (b[3] & 3) != FRAME_I)) {
         printf("%s: corrupt, frame %u\n", path.c_str(), i);
         return 1;
       }
       EncodedFrame frame;
       frame.type = b[3] & 3;
       frame.deblock = b[3] >> 2 & 7;
-      frame.has_block32 = !old && (b[3] >> 5 & 1);
+      frame.has_block32 = b[3] >> 5 & 1;
       frame.qp = b[4];
       frame.refs[0] = b[5] & 15;
       frame.refs[1] = b[5] >> 4;
       frame.store = b[6] & 15;
-      frame.disp = old ? b[6] >> 4 | b[7] << 4 : b[7] | b[8] << 8 | b[9] << 16;
-      frame.payload.assign(b + header_size, b + header_size + size);
+      frame.disp = b[7] | b[8] << 8 | b[9] << 16;
+      frame.payload.assign(b + HDR, b + HDR + size);
       frames.push_back(std::move(frame));
-      pos += header_size + size;
+      pos += HDR + size;
     }
     muxer.append(frames, header.frames);
   }

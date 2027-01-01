@@ -140,14 +140,6 @@ ELV_AI uint32_t bilinear4(uint32_t a, uint32_t b, int frac) {
 // Strides are in bytes unless noted; `k` is the PIE_CONST table. The "intermediate buffer" holds
 // signed pixels (^0x80) with a row stride of 32 bytes. The 16 / 8 name suffix is the block width.
 extern "C" {
-// Fetch 32 or 16 pixel wide rows from an unaligned source into the intermediate buffer
-void elv_pie_fetch32(void* dst, const void* src, int src_stride, int h, const void* k);
-void elv_pie_fetch16(void* dst, const void* src, int src_stride, int h, const void* k);
-// Plain copy from an unaligned source to an aligned destination
-void elv_pie_copy16(void* dst, const void* src, int src_stride, int dst_stride, int h);
-void elv_pie_copy8(void* dst, const void* src, int src_stride, int dst_stride, int h);
-// The same for 32 pixels, both sides aligned
-void elv_pie_copy32a(void* dst, const void* src, int src_stride, int dst_stride, int h);
 // Horizontal luma filter, intermediate -> intermediate; h1/h2/h3 = quarter position
 void elv_pie_h1(void* dst, const void* src, int h, const void* k);
 void elv_pie_h2(void* dst, const void* src, int h, const void* k);
@@ -168,9 +160,6 @@ void elv_pie_avg8(void* dst, const void* src, int dst_stride, int h, const void*
 // Add a constant to the block; the value is given as two int8 parts that sum to it
 void elv_pie_dc16(void* dst, int dst_stride, int h, const void* two_halves, const void* k);
 void elv_pie_dc8(void* dst, int dst_stride, int h, const void* two_halves, const void* k);
-// Chroma bilinear: horizontal (inter -> inter) and vertical (inter -> dst); ck = PIE_CHROMA_COEF[frac]
-void elv_pie_ch(void* dst, const void* src, int h, const void* ck);
-void elv_pie_cv8(void* dst, const void* src, int dst_stride, int h, const void* ck);
 // Aligned copy; n = number of 64-byte blocks
 void elv_pie_blk64(void* dst, const void* src, int n);
 // Horizontal edge deblocking filter; the tables are built in deblock_simd_tables()
@@ -207,19 +196,14 @@ static ELV_TAB const int8_t PIE_CHROMA_COEF[8][4][16] ELV_ALIGN16 = {
 };
 #endif  // ELV_PIE
 
-// ---- Motion compensation: block level -----------------------------------------------------------
+#ifndef ELV_PIE
+// ---- Motion compensation: block level, plain C++ (the encoder uses it too; the SIMD version is in elv_tiles.h) ----
 
 // Temporary buffers: fetched window, horizontal filter output, second reference's prediction.
 struct Scratch {
-#ifdef ELV_PIE
-  PixelWord fetched[32 * 22 / 4] ELV_ALIGN16;
-  PixelWord filtered[32 * 22 / 4] ELV_ALIGN16;
-  PixelWord second[16 * 16 / 4] ELV_ALIGN16;
-#else
   PixelWord fetched[24 * 24 / 4];
   PixelWord filtered[24 * 24 / 4];
   PixelWord second[16 * 16 / 4];
-#endif
 };
 
 // The part of fetch() for windows that reach outside the frame
@@ -277,98 +261,12 @@ ELV_FAST static void fetch(const uint8_t* ref, int W, int H, int x, int y, int w
   fetch_outside(ref, W, H, x, y, w, h, (uint8_t*)dst, dst_stride * 4);
 }
 
-#ifdef ELV_PIE
-ELV_AI bool window_inside(int W, int H, int x, int y, int w, int h) {
-  return ELV_LIKELY(x >= 0 && y >= 0 && x + w <= W && y + h <= H);
-}
-
-// Fetch the window into the SIMD buffer. Reads may overrun the window end by up to 47 bytes (SLOT_PAD).
-ELV_FAST static void fetch_signed(const uint8_t* ref, int W, int H, int x, int y, int w, int h,
-                                  PixelWord* dst, PixelWord* tmp) {
-  const uint8_t* src = ref + y * W + x;
-  int src_stride = W;
-  if (!window_inside(W, H, x, y, w, h)) {
-    fetch(ref, W, H, x, y, w, h, tmp, 8);
-    src = (const uint8_t*)tmp;
-    src_stride = 32;
-  }
-  if (w > 16) elv_pie_fetch32(dst, src, src_stride, h, PIE_CONST);
-  else        elv_pie_fetch16(dst, src, src_stride, h, PIE_CONST);
-}
-
-// SIMD counterpart of mc_luma; x, y are full pixels, fx, fy the quarter pixel position.
-ELV_AI void mc_luma_simd(const uint8_t* ref, int W, int H, int x, int y, int fx, int fy, int w,
-                         int h, PixelWord* dst, int dst_stride, Scratch& scratch) {
-  if (!(fx | fy)) {
-    if (window_inside(W, H, x, y, w, h)) {
-      if (w == 16) elv_pie_copy16(dst, ref + y * W + x, W, dst_stride * 4, h);
-      else         elv_pie_copy8(dst, ref + y * W + x, W, dst_stride * 4, h);
-    } else {
-      fetch(ref, W, H, x, y, w, h, dst, dst_stride);
-    }
-    return;
-  }
-
-  // The 6-tap filter needs 2 pixels before and 3 after in each direction.
-  fetch_signed(ref, W, H, x - (fx ? 2 : 0), y - (fy ? 2 : 0), w + (fx ? 5 : 0), h + (fy ? 5 : 0),
-               scratch.fetched, scratch.filtered);
-  const PixelWord* src = scratch.fetched;
-  if (fx) {
-    const int rows = h + (fy ? 5 : 0);
-    if (fx == 1)      elv_pie_h1(scratch.filtered, src, rows, PIE_CONST);
-    else if (fx == 2) elv_pie_h2(scratch.filtered, src, rows, PIE_CONST);
-    else              elv_pie_h3(scratch.filtered, src, rows, PIE_CONST);
-    src = scratch.filtered;
-    if (!fy) {
-      if (w == 16) elv_pie_out16(dst, src, dst_stride * 4, h, PIE_CONST);
-      else         elv_pie_out8(dst, src, dst_stride * 4, h, PIE_CONST);
-      return;
-    }
-  }
-  if (w == 16) {
-    if (fy == 1)      elv_pie_v1_16(dst, src, dst_stride * 4, h, PIE_CONST);
-    else if (fy == 2) elv_pie_v2_16(dst, src, dst_stride * 4, h, PIE_CONST);
-    else              elv_pie_v3_16(dst, src, dst_stride * 4, h, PIE_CONST);
-  } else {
-    if (fy == 1)      elv_pie_v1_8(dst, src, dst_stride * 4, h, PIE_CONST);
-    else if (fy == 2) elv_pie_v2_8(dst, src, dst_stride * 4, h, PIE_CONST);
-    else              elv_pie_v3_8(dst, src, dst_stride * 4, h, PIE_CONST);
-  }
-}
-
-// SIMD counterpart of mc_chroma for 8 pixel width
-ELV_AI void mc_chroma8_simd(const uint8_t* ref, int W, int H, int x, int y, int fx, int fy, int h,
-                            PixelWord* dst, int dst_stride, Scratch& scratch) {
-  const int w = 8;
-  if (!(fx | fy)) {
-    if (window_inside(W, H, x, y, w, h)) elv_pie_copy8(dst, ref + y * W + x, W, dst_stride * 4, h);
-    else                                 fetch(ref, W, H, x, y, w, h, dst, dst_stride);
-    return;
-  }
-  const int rows = h + (fy ? 1 : 0);
-  fetch_signed(ref, W, H, x, y, w + (fx ? 1 : 0), rows, scratch.fetched, scratch.filtered);
-  const PixelWord* src = scratch.fetched;
-  if (fx) {
-    elv_pie_ch(scratch.filtered, src, rows, PIE_CHROMA_COEF[fx]);
-    src = scratch.filtered;
-    if (!fy) {
-      elv_pie_out8(dst, src, dst_stride * 4, h, PIE_CONST);
-      return;
-    }
-  }
-  elv_pie_cv8(dst, src, dst_stride * 4, h, PIE_CHROMA_COEF[fy]);
-}
-#endif  // ELV_PIE
-
 // Predict a luma block. (x, y) block position, (mvx, mvy) 1/4 pixel vector, dst_stride in words.
 ELV_FAST static void mc_luma(const uint8_t* ref, int W, int H, int x, int y, int mvx, int mvy,
                              int w, int h, PixelWord* dst, int dst_stride, Scratch& scratch) {
   const int fx = mvx & 3, fy = mvy & 3;
   x += mvx >> 2;
   y += mvy >> 2;
-#ifdef ELV_PIE
-  mc_luma_simd(ref, W, H, x, y, fx, fy, w, h, dst, dst_stride, scratch);
-#else
   if (!(fx | fy)) {
     fetch(ref, W, H, x, y, w, h, dst, dst_stride);
     return;
@@ -391,7 +289,6 @@ ELV_FAST static void mc_luma(const uint8_t* ref, int W, int H, int x, int y, int
   if (fy == 1)      filter_vertical<1>(src, tmp_stride, dst, dst_stride, w, h);
   else if (fy == 2) filter_vertical<2>(src, tmp_stride, dst, dst_stride, w, h);
   else if (fy == 3) filter_vertical<3>(src, tmp_stride, dst, dst_stride, w, h);
-#endif
 }
 
 // Predict a chroma block. All sizes are chroma pixels; the vector is in 1/8 pixel on this plane.
@@ -400,12 +297,6 @@ ELV_FAST static void mc_chroma(const uint8_t* ref, int W, int H, int x, int y, i
   const int fx = mvx & 7, fy = mvy & 7;
   x += mvx >> 3;
   y += mvy >> 3;
-#ifdef ELV_PIE
-  if (w == 8) {
-    mc_chroma8_simd(ref, W, H, x, y, fx, fy, h, dst, dst_stride, scratch);
-    return;
-  }
-#endif
   if (!(fx | fy)) {
     fetch(ref, W, H, x, y, w, h, dst, dst_stride);
     return;
@@ -451,16 +342,6 @@ ELV_FAST static void mc_chroma(const uint8_t* ref, int W, int H, int x, int y, i
 // dst = average(dst, src). Strides are in words.
 ELV_FAST static void average_into(const PixelWord* src, int src_stride, PixelWord* dst,
                                   int dst_stride, int w, int h) {
-#ifdef ELV_PIE
-  if (w == 16) {
-    elv_pie_avg16(dst, src, dst_stride * 4, h, PIE_CONST);
-    return;
-  }
-  if (w == 8) {
-    elv_pie_avg8(dst, src, dst_stride * 4, h, PIE_CONST);
-    return;
-  }
-#endif
   do {
     for (int x = 0; x < w >> 2; x++) dst[x] = avg4(src[x], dst[x]);
     src += src_stride;
@@ -468,93 +349,6 @@ ELV_FAST static void average_into(const PixelWord* src, int src_stride, PixelWor
   } while (--h);
 }
 
-struct RefPic {
-  const uint8_t* plane[3];  // Y, U, V
-};
-
-// Predict the three planes of a motion partition. x, y, w, h in luma pixels; strides in 32-bit words.
-ELV_FAST static void predict_part(const RefPic* refs, int W, int H, const MotionInfo& motion, int x,
-                                  int y, int w, int h, PixelWord* Y, int y_stride, PixelWord* U,
-                                  PixelWord* V, int c_stride, Scratch& scratch) {
-  const int first = motion.ref == REF_LIST1 ? 1 : 0;
-  const int count = motion.ref == REF_BI ? 2 : 1;
-  for (int i = 0; i < count; i++) {
-    // For bidirectional, the second prediction goes to a temporary buffer, then is averaged with the first.
-    const int list = first + i;
-    const RefPic& ref = refs[list];
-    const int mvx = motion.mv[list][0], mvy = motion.mv[list][1];
-
-    mc_luma(ref.plane[0], W, H, x, y, mvx, mvy, w, h, i ? scratch.second : Y, i ? 4 : y_stride,
-            scratch);
-    if (i) average_into(scratch.second, 4, Y, y_stride, w, h);
-
-    for (int c = 1; c < 3; c++) {
-      PixelWord* dst = c == 1 ? U : V;
-      mc_chroma(ref.plane[c], W / 2, H / 2, x / 2, y / 2, mvx, mvy, w / 2, h / 2,
-                i ? scratch.second : dst, i ? 4 : c_stride, scratch);
-      if (i) average_into(scratch.second, 4, dst, c_stride, w / 2, h / 2);
-    }
-  }
-}
-
-// Copy a full-pel block of any width that is a multiple of 8 (16 rows of luma or 8 of chroma).
-ELV_FAST static void copy_wide(const uint8_t* ref, int W, int H, int x, int y, int w, int h, uint8_t* dst,
-                               int dst_stride) {
-#ifdef ELV_PIE
-  if (window_inside(W, H, x, y, w, h)) {
-    const uint8_t* src = ref + y * W + x;
-    if (dst_stride & 15) {  // chroma when W is not a multiple of 32: every other row is only 8-byte aligned
-      for (; w; w -= 8, dst += 8, src += 8) elv_pie_copy8(dst, src, W, dst_stride, h);
-      return;
-    }
-    if ((intptr_t)dst & 15) {  // SIMD stores need aligned addresses; chroma of an odd MB is only 8-byte aligned
-      elv_pie_copy8(dst, src, W, dst_stride, h);
-      dst += 8, src += 8, w -= 8;
-    }
-    if (!((intptr_t)src & 15))
-      for (; w >= 32; w -= 32, dst += 32, src += 32) elv_pie_copy32a(dst, src, W, dst_stride, h);
-    for (; w >= 16; w -= 16, dst += 16, src += 16) elv_pie_copy16(dst, src, W, dst_stride, h);
-    if (w) elv_pie_copy8(dst, src, W, dst_stride, h);
-    return;
-  }
-#endif
-  fetch(ref, W, H, x, y, w, h, (PixelWord*)dst, dst_stride >> 2);
-}
-
-// Predict `count` adjacent 16x16 MBs with the same motion. Same result as predict_part for each, but the
-// setup is done once and full-pel references are copied in one piece. Strides are in bytes.
-ELV_STAGE void predict_run(const RefPic* refs, int W, int H, const MotionInfo& motion, int x, int y, int count,
-                                 uint8_t* Y, int y_stride, uint8_t* U, uint8_t* V, int c_stride, Scratch& scratch) {
-  const int first = first_list(motion), last = last_list(motion);
-  for (int list = first; list <= last; list++) {
-    const int mvx = motion.mv[list][0], mvy = motion.mv[list][1];
-    const bool average = list > first;
-    PixelWord* const second = scratch.second;
-    if (!average && !((mvx | mvy) & 3)) {
-      copy_wide(refs[list].plane[0], W, H, x + (mvx >> 2), y + (mvy >> 2), count * 16, 16, Y, y_stride);
-    } else {
-      for (int i = 0; i < count; i++) {
-        PixelWord* dst = (PixelWord*)(Y + i * 16);
-        mc_luma(refs[list].plane[0], W, H, x + i * 16, y, mvx, mvy, 16, 16, average ? second : dst,
-                average ? 4 : y_stride >> 2, scratch);
-        if (average) average_into(second, 4, dst, y_stride >> 2, 16, 16);
-      }
-    }
-    for (int c = 1; c < 3; c++) {
-      const uint8_t* ref = refs[list].plane[c];
-      uint8_t* plane = c == 1 ? U : V;
-      if (!average && !((mvx | mvy) & 7)) {
-        copy_wide(ref, W / 2, H / 2, x / 2 + (mvx >> 3), y / 2 + (mvy >> 3), count * 8, 8, plane, c_stride);
-        continue;
-      }
-      for (int i = 0; i < count; i++) {
-        PixelWord* dst = (PixelWord*)(plane + i * 8);
-        mc_chroma(ref, W / 2, H / 2, x / 2 + i * 8, y / 2, mvx, mvy, 8, 8, average ? second : dst,
-                  average ? 4 : c_stride >> 2, scratch);
-        if (average) average_into(second, 4, dst, c_stride >> 2, 8, 8);
-      }
-    }
-  }
-}
+#endif  // !ELV_PIE
 
 }  // namespace elv

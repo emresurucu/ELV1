@@ -8,5 +8,4 @@ idf_component_register(
 target_compile_options(${COMPONENT_LIB} PRIVATE
   -O3 -fno-schedule-insns -fwrapv -Wno-misleading-indentation -Wno-missing-field-initializers)
 
-# ELV_ROW_WORKER: filtering and PSRAM writes run on the other core (row_task)
-target_compile_definitions(${COMPONENT_LIB} PRIVATE ELV_PIE ELV_ROW_WORKER ELV_MAXW=800)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE ELV_PIE ELV_MAXW=800)

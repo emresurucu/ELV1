@@ -1,7 +1,10 @@
 // ELV decoder. Uses no dynamic memory, floating point, division or libc.
 //
 //   Work   : working memory; must be in INTERNAL SRAM (this is where the speed comes from)
-//   slot[] : NREF frame buffers, each slot_bytes(W, H) bytes, SLOT_ALIGN aligned, PSRAM
+//   slot[] : NREF frame buffers, each slot_bytes(W, H) bytes, SLOT_ALIGN aligned, PSRAM. Tiled: see elv_tiles.h
+//
+// The CPU does not touch the slots: a TileMover (DMA) brings the tiles each block needs to Work and takes finished rows
+// back. For that, the headers of an MB row come in the bitstream before the residual of the row above it.
 //
 // Usage:
 //   decoder.init(&work, W, H, slots);
@@ -11,11 +14,11 @@
 //
 // Build options:
 //   ELV_PIE       : use the ESP32-S3 SIMD kernels (elv_pie.S)
-//   ELV_ROW_WORKER: work with two windows; filtering and writing decoded rows can go to the other core
 #pragma once
 #include <stddef.h>
 
 #include "elv.h"
+#include "elv_tiles.h"
 
 #define ELV_AI_M inline __attribute__((always_inline))  // ELV_AI for member functions
 
@@ -34,23 +37,21 @@ enum ProfileStage {
   STAGE_INTRA = 4,
   STAGE_DEBLOCK = 5,
   STAGE_OUTPUT = 6,
+  STAGE_HEADERS = 7,
+  STAGE_PLAN = 8,
 };
 
-#ifdef ELV_ROW_WORKER
-#define ELV_NWIN 2
-#else
-#define ELV_NWIN 1
-#endif
-
-// The last work on decoded MB rows (Decoder::finish_row: filtering and writing to the frame slot)
-// can be done by a task on another core. Rows must be finished in the order they are posted.
-struct RowWorker {
+// Moves tiles between the slots and internal RAM. Without one, the decoder copies them itself.
+struct TilePiece {
+  const uint8_t* source;  // in a slot
+  int bytes;              // consecutive tiles
+};
+struct TileMover {
   void* ctx;
-  void (*post)(void* ctx, int row);  // row is ready; returns immediately
-  void (*wait)(void* ctx, int row);  // wait until `row` is done
-  // Optional: finish_row() does not copy to the slot itself, it calls this for each plane (DMA). Before
-  // wait() returns, the copy must be done and the cache lines of dst invalidated.
-  void (*write)(void* ctx, void* dst, const void* src, uint32_t n);
+  void (*read)(void* ctx, const TilePiece* pieces, int count, uint8_t* dst, int bytes);  // start, return immediately
+  bool (*read_done)(void* ctx);
+  void (*write)(void* ctx, uint8_t* dst, const uint8_t* src, int bytes);  // add to the batch; bytes = 0: start it
+  void (*finish)(void* ctx);                                              // wait until the batch is written
 };
 
 // ---- Range decoder ------------------------------------------------------------------------------
@@ -80,7 +81,7 @@ struct RangeDecoder {
 
   // Context coded bit
   ELV_AI_M int bit(BitModel& model) {
-    uint32_t bound = (range >> 12) * prob_zero12(model);
+    uint32_t bound = zero_bound(range, model);
     int value;
     if (code < bound) {
       range = bound;
@@ -108,6 +109,46 @@ struct RangeDecoder {
 
 // ---- Working memory -----------------------------------------------------------------------------
 
+// Tiles arrive in banks: one DMA batch each, used in turn.
+enum {
+  BANKS = 4,
+  BANK_TILES = 160,
+  BANK_BYTES = BANK_TILES * 64,
+  BANK_ENTRIES = 320,   // patch tables
+  BANK_PATCHES = 96,
+  MAX_RUN = 6,  // MBs predicted in one piece
+  // Most tiles that one prediction may need, per reference: MAX_RUN MBs in one piece; a split MB (both references)
+  NEED_PER_MB = 9, NEED_EXTRA = 18, NEED_SPLIT = 96, NEED_PATCHES = 16,
+};
+static_assert(BANK_TILES >= 2 * (MAX_RUN * NEED_PER_MB + NEED_EXTRA) && BANKS * BANK_BYTES <= 65536, "bank size");
+
+struct TileBank {
+  TilePiece pieces[BANK_TILES];
+  uint16_t entries[BANK_ENTRIES + 2];  // the kernels may read past the end of a table
+  Patch patches[BANK_PATCHES];
+  int piece_count, tiles, used, patch_count;
+  int end_mb;  // MBs before this one have their patches in this or an earlier bank
+};
+
+// The patch planned last on a plane; the next one usually overlaps it.
+struct RecentPatch {
+  const uint16_t* entries;
+  int16_t col, col_end, strip, strip_end;
+  uint32_t bank;  // number of the bank, from 1; 0 = none
+};
+
+enum HeaderFlag { MB_SKIP = 1, MB_INTRA = 2, MB_SPLIT = 4 };
+
+// What the headers of an MB row say
+struct RowInfo {
+  // Motion info of 8x8 blocks: [0] bottom half of the MB row above, [1..2] this row.
+  // There is one padding column on the left and right.
+  MotionInfo mi[3][MAXW / 8 + 2];
+  uint8_t uniform[2 * (MAXW / 16)];  // see deblock_row(); second half is the row above
+  uint8_t flags[MAXW / 16];          // HeaderFlag
+  uint8_t run[MAXW / 16];            // MBs with the same motion from here on, predicted in one piece; 0 = not a start
+};
+
 struct Work {
   RangeDecoder rc;
   Contexts contexts[3];  // I, P, B (non-reference B shares with B)
@@ -124,20 +165,20 @@ struct Work {
   static constexpr int TOP_START = 16;
   uint8_t top_rows[3][TOP_START + MAXW + 16] ELV_ALIGN16;
 
-  // What one MB row and its filter need. Above the pixels, 8 luma (4 chroma) rows of the previous
-  // row whose filtering is not finished yet are carried. With ELV_ROW_WORKER the next row is
-  // decoded in one window while the other is being finished.
+  // Pixels of one MB row. Above them, 8 luma (4 chroma) rows of the previous row whose filtering is not finished yet
+  // are carried.
   struct Window {
     uint32_t Y[(8 + 16) * MAXW / 4] ELV_ALIGN16;
     uint32_t U[(4 + 8) * MAXW / 8] ELV_ALIGN16;
     uint32_t V[(4 + 8) * MAXW / 8] ELV_ALIGN16;
-    // Motion info of 8x8 blocks: [0] bottom half of the MB row above, [1..2] this row.
-    // There is one padding column on the left and right.
-    MotionInfo mi[3][MAXW / 8 + 2];
-    uint8_t uniform[2 * (MAXW / 16)];  // see deblock_row(); second half is the row above
-  } windows[ELV_NWIN];
+  } window;
+  RowInfo info[2];  // the row being decoded and the next one
 
-  Scratch scratch;
+  uint8_t bank_data[BANKS][BANK_BYTES] __attribute__((aligned(64)));
+  uint8_t staging[24 * MAXW * 3 / 2] __attribute__((aligned(64)));  // finished rows as tiles, on their way to the slot
+  TileBank banks[BANKS];
+
+  TileScratch scratch;
   int32_t coef[256];              // stays all zero between blocks (idct_add clears it)
   uint8_t levels[18 * 18 + 4] ELV_ALIGN16;  // clipped levels for context selection, with a zero border;
                                             // all zero between blocks
@@ -145,7 +186,7 @@ struct Work {
 };
 
 // File: header (FILE_HDR bytes), groups, index.
-//   0-3 "ELV4" ("ELV3": the same without 32x32 blocks) | 4 width | 6 height | 8 frame rate numerator | 10 denominator (all 16 bit)
+//   0-3 "ELV5" | 4 width | 6 height | 8 frame rate numerator | 10 denominator (all 16 bit)
 //   12 frame count | 16 index offset in the file | 20 number of I frames in the index (all 32 bit)
 //   24 audio packet duration, ms (0 = no audio) | 26 samples to drop from the start of decoded audio (16 bit) | 28-31 zero
 // Each group starts with an I frame and decodes on its own: group header, audio of that span, frames.
@@ -169,7 +210,7 @@ static inline bool read_file_header(const uint8_t* b, FileHeader& h) {
   h.key_count = read_u32(b + 20);
   h.audio_packet_ms = b[24] | b[25] << 8;
   h.audio_skip = b[26] | b[27] << 8;
-  return b[0] == 'E' && b[1] == 'L' && b[2] == 'V' && (b[3] == '3' || b[3] == '4') && h.W > 0 && h.W <= MAXW && h.W % 16 == 0 &&
+  return b[0] == 'E' && b[1] == 'L' && b[2] == 'V' && b[3] == '5' && h.W > 0 && h.W <= MAXW && h.W % 16 == 0 &&
          h.H > 0 && h.H <= MAX_SIDE && h.H % 16 == 0 && h.fps_num && h.fps_den;
 }
 
@@ -354,18 +395,11 @@ struct FrameState {
   Work& work;
   RangeDecoder& rc;
   Contexts& c;
-  const RefPic* refs;
   int type, qstep;
   int W, H, mbw;
   int mi_stride;
   int y_stride, c_stride;  // bytes
-  uint8_t* uniform;        // Window::uniform
-
-  // Skipped MBs with the same motion next to each other, not predicted yet
-  struct {
-    MotionInfo motion;
-    int mx, count;
-  } run;
+  uint8_t* uniform;        // RowInfo::uniform
 };
 
 struct Macroblock {
@@ -373,90 +407,303 @@ struct Macroblock {
   MotionInfo* mi;        // top left 8x8
   uint8_t *y, *u, *v;    // pixels in the window
   bool has_left, has_top, has_top_right;
-  bool skip, intra;
+  bool intra;
   int tx;                // 0 = 16x16, 1 = 8x8, 2 = 4x4
 };
 
-ELV_AI void predict_inter_block(FrameState& fs, Macroblock& mb, const MotionInfo& motion, int x,
-                                int y, int w, int h) {
-  const int S = fs.y_stride, C = fs.c_stride;
-  predict_part(fs.refs, fs.W, fs.H, motion, mb.mx * 16 + x, mb.my * 16 + y, w, h,
-               (PixelWord*)(mb.y + y * S + x), S / 4, (PixelWord*)(mb.u + y / 2 * C + x / 2),
-               (PixelWord*)(mb.v + y / 2 * C + x / 2), C / 4, fs.work.scratch);
-}
-
-// Predict the pending run. mb: any MB of the row
-ELV_AI void finish_run(FrameState& fs, const Macroblock& mb) {
-  if (!fs.run.count) return;
-  const int back = mb.mx - fs.run.mx;
-  ELV_T(STAGE_MOTION);
-  predict_run(fs.refs, fs.W, fs.H, fs.run.motion, fs.run.mx * 16, mb.my * 16, fs.run.count, mb.y - back * 16,
-              fs.y_stride, mb.u - back * 8, mb.v - back * 8, fs.c_stride, fs.work.scratch);
-  ELV_T(STAGE_OTHER);
-  fs.run.count = 0;
-}
+// ---- Headers of an MB row -----------------------------------------------------------------------
 
 // Motion of a skip or merge MB: an index into the candidate list
-ELV_AI MotionInfo read_merge(FrameState& fs, const Macroblock& mb) {
+ELV_AI MotionInfo read_merge(FrameState& fs, const MotionInfo* m) {
   int index = 0;
   while (index < 3 && fs.rc.bit(fs.c.merge_index[index])) index++;
   MotionInfo candidates[4];
-  merge_list(mb.mi, fs.mi_stride, fs.type != FRAME_P, candidates, index);
+  merge_list(m, fs.mi_stride, fs.type != FRAME_P, candidates, index);
   return candidates[index];
 }
 
-// Note the motion of `count` MBs starting at mb; finish_run() predicts them together with their neighbors.
-ELV_AI void add_to_run(FrameState& fs, const Macroblock& mb, const MotionInfo& motion, int count) {
-  if (fs.run.count && same_motion(fs.run.motion, motion)) {
-    fs.uniform[mb.mx] = 2;
+// Kind of the 32x32 block whose upper left MB is (mx, my), and in m[0] its motion. Read in the upper of its two MB rows.
+ELV_AI int read_block32(FrameState& fs, MotionInfo* m, int mx, int my) {
+  RangeDecoder& rc = fs.rc;
+  Contexts& c = fs.c;
+  uint8_t* const kind = fs.work.block32 + (mx >> 1);  // still holds the block above
+  if (mx + 1 >= fs.mbw || my + 1 >= fs.work.mbh) return *kind = BLOCK32_NONE;
+  const int neighbors = (mx && kind[-1]) + (*kind != 0);
+  if (!rc.bit(c.block32[neighbors])) return *kind = BLOCK32_NONE;
+
+  *kind = rc.bit(c.block32_coded) ? BLOCK32_CODED : BLOCK32_SKIP;
+  if (*kind == BLOCK32_SKIP || rc.bit(c.block32_merge)) {
+    int index = 0;
+    while (index < 3 && rc.bit(c.block32_merge_index[index])) index++;
+    MotionInfo candidates[4];
+    merge_list(m, fs.mi_stride, fs.type != FRAME_P, candidates, index, 4);
+    m[0] = candidates[index];
   } else {
-    finish_run(fs, mb);
-    fs.uniform[mb.mx] = 1;
-    fs.run.motion = motion;
-    fs.run.mx = mb.mx;
+    m[0] = read_part_motion(rc, c, m, fs.mi_stride, 0, 0, 4, fs.type);
   }
-  fs.run.count += count;
+  return *kind;
 }
 
-// Skipped MB: only note the motion; finish_run() predicts it together with its neighbors.
-ELV_AI void decode_skip(FrameState& fs, Macroblock& mb) {
-  MotionInfo* m = mb.mi;
-  const MotionInfo motion = read_merge(fs, mb);
-  m[0] = m[1] = m[fs.mi_stride] = m[fs.mi_stride + 1] = motion;
-  add_to_run(fs, mb, motion, 1);
-}
-
-// Other inter MBs: read the motion and write the prediction into the window.
-ELV_STAGE void decode_inter_prediction(FrameState& fs, Macroblock& mb) {
-  MotionInfo* m = mb.mi;
+// The half of a 32x32 block that lies in this MB row; mx: its left MB. Returns false if the MBs are coded one by one.
+ELV_AI bool read_block32_row(FrameState& fs, MotionInfo* m, uint8_t* flags, int mx, int my) {
+  Work& work = fs.work;
   const int ms = fs.mi_stride;
-
-  bool whole = true;  // do all four 8x8s carry the same motion
-  if (fs.rc.bit(fs.c.merge)) {
-    m[0] = m[1] = m[ms] = m[ms + 1] = read_merge(fs, mb);
+  int kind;
+  if (my & 1) {
+    kind = work.block32[mx >> 1];
+    if (kind) m[0] = m[-ms];
   } else {
-    read_motion(fs.work, fs.c, m, ms, fs.type);
-    whole = same_motion(m[0], m[1]) && same_motion(m[0], m[ms]) && same_motion(m[0], m[ms + 1]);
+    kind = read_block32(fs, m, mx, my);
   }
-  fs.uniform[mb.mx] = whole;
+  if (!kind) return false;
 
-  // Merge blocks with the same motion for prediction: a large block is cheaper.
-  ELV_T(STAGE_MOTION);
-  if (whole) {
-    predict_run(fs.refs, fs.W, fs.H, m[0], mb.mx * 16, mb.my * 16, 1, mb.y, fs.y_stride, mb.u, mb.v, fs.c_stride,
-                fs.work.scratch);
+  m[0].residual = RESIDUAL_NONE;
+  const MotionInfo motion = m[0];
+  m[1] = m[2] = m[3] = m[ms] = m[ms + 1] = m[ms + 2] = m[ms + 3] = motion;
+  work.intra_left = work.intra_top[mx] = work.intra_top[mx + 1] = 0;
+  for (int i = mx; i < mx + 2; i++) {
+    const bool skip = kind == BLOCK32_SKIP || !fs.rc.bit(fs.c.block32_residual[work.skip_left + work.skip_top[i]]);
+    work.skip_left = work.skip_top[i] = skip;
+    flags[i] = skip ? MB_SKIP : 0;
+  }
+  return true;
+}
+
+ELV_AI void read_mb_header(FrameState& fs, MotionInfo* m, uint8_t& flags, int mx) {
+  Work& work = fs.work;
+  RangeDecoder& rc = fs.rc;
+  Contexts& c = fs.c;
+  const int ms = fs.mi_stride;
+  const bool skip = rc.bit(c.skip[work.skip_left + work.skip_top[mx]]);
+  const bool intra = skip ? false : rc.bit(c.intra[work.intra_left + work.intra_top[mx]]);
+  work.skip_left = work.skip_top[mx] = skip;
+  work.intra_left = work.intra_top[mx] = intra;
+  flags = skip ? MB_SKIP : intra ? MB_INTRA : 0;
+  if (intra) {
+    m[0].ref = m[1].ref = m[ms].ref = m[ms + 1].ref = REF_INTRA;
+  } else if (skip || rc.bit(c.merge)) {
+    const MotionInfo motion = read_merge(fs, m);
+    m[0] = m[1] = m[ms] = m[ms + 1] = motion;
   } else {
-    for (int by = 0; by < 2; by++) {
-      const MotionInfo* row = m + by * ms;
-      if (same_motion(row[0], row[1])) {
-        predict_inter_block(fs, mb, row[0], 0, by * 8, 16, 8);
-      } else {
-        for (int bx = 0; bx < 2; bx++) predict_inter_block(fs, mb, row[bx], bx * 8, by * 8, 8, 8);
+    read_motion(fs.work, c, m, ms, fs.type);
+    if (!(same_motion(m[0], m[1]) && same_motion(m[0], m[ms]) && same_motion(m[0], m[ms + 1]))) flags = MB_SPLIT;
+  }
+}
+
+// Read the headers of MB row my, and find the runs of MBs that can be predicted in one piece.
+ELV_STAGE void read_row_headers(FrameState& fs, RowInfo& info, int my, bool joined) {
+  Work& work = fs.work;
+  const int mbw = fs.mbw;
+  if (fs.type == FRAME_I) {
+    for (int mx = 0; mx < mbw; mx++) info.flags[mx] = MB_INTRA, info.uniform[mx] = info.run[mx] = 0;
+    for (int i = 1; i <= mbw * 2; i++) info.mi[1][i].ref = info.mi[2][i].ref = REF_INTRA;
+    return;
+  }
+  ELV_T(STAGE_HEADERS);
+  work.skip_left = work.intra_left = 0;
+  MotionInfo* m = &info.mi[1][1];
+  int start = 0, length = 0;  // the current run; length 0: none
+  for (int mx = 0; mx < mbw;) {
+    int count = 1;
+    if (joined && !(mx & 1) && read_block32_row(fs, m, info.flags, mx, my)) count = 2;
+    else read_mb_header(fs, m, info.flags[mx], mx);
+
+    for (; count; count--, mx++, m += 2) {
+      info.run[mx] = 0;
+      if (info.flags[mx] & (MB_INTRA | MB_SPLIT)) {
+        info.uniform[mx] = 0;
+        length = 0;
+        continue;
       }
+      const bool same = length && same_motion(m[-1], m[0]);
+      info.uniform[mx] = same ? 2 : 1;
+      if (!same || length == MAX_RUN) {
+        start = mx;
+        length = 0;
+      }
+      info.run[start] = ++length;
     }
   }
   ELV_T(STAGE_OTHER);
 }
+
+// ---- Tile feed ----------------------------------------------------------------------------------
+
+// Visit the parts of a split MB: f(x, y, w, motion); they are 8 rows high. Equal neighbors are joined.
+template <class F>
+ELV_AI void for_each_part(const MotionInfo* m, int mi_stride, F f) {
+  for (int by = 0; by < 2; by++, m += mi_stride) {
+    if (same_motion(m[0], m[1])) {
+      f(0, by * 8, 16, m[0]);
+    } else {
+      f(0, by * 8, 8, m[0]);
+      f(8, by * 8, 8, m[1]);
+    }
+  }
+}
+
+// Keeps the tile banks filled. The counters only grow:
+//   consumed <= done <= launched <= planned <= consumed + BANKS - 1
+// The bank before the one in use must stay too: patches may point to its tiles.
+struct TileFeed {
+  Work& work;
+  const TileMover& mover;
+  const uint8_t* refs[2];
+  int W, H, mbw, mi_stride;
+  int next_mb = 0, limit_mb = 0;  // next MB to plan; number of MBs whose headers have been read
+  uint32_t planned = 0, launched = 0, done = 0, consumed = 0;
+  const Patch* cursor;            // patches of the next prediction
+  RecentPatch recent[4];          // [list * 2 + chroma]
+
+  ELV_AI_M TileFeed(Work& w, const TileMover& m, const uint8_t* const* slots, int stride)
+      : work(w), mover(m), refs{slots[0], slots[1]}, W(w.W), H(w.H), mbw(w.mbw), mi_stride(stride), cursor(w.banks[0].patches) {
+    for (RecentPatch& patch : recent) patch.bank = 0;
+  }
+
+  // Add the tiles of a window to the bank, except those that the last patch already has.
+  // plane: list * 2 + chroma; x, w in bytes; H: of the plane
+  ELV_FAST __attribute__((noinline)) void add_patch(TileBank& bank, int plane, const uint8_t* source, int H, int x, int y, int w, int h) {
+    const int col = clamp_to(x, W) >> 4, col_end = (clamp_to(x + w - 1, W) >> 4) + 1, cols = col_end - col;
+    const int strip = clamp_to(y, H) >> 2, strip_end = strip + tile_strips(y, h, H);
+    const uint32_t now = planned + 1;
+    const uint32_t slot = planned % BANKS, bank_bytes = BANK_BYTES;
+    uint16_t* out = bank.entries + bank.used;
+    bank.used += (strip_end - strip) * cols;
+    Patch& patch = bank.patches[bank.patch_count++];
+    patch.tiles = out;
+    patch.x = x;
+    patch.y = y;
+    patch.position = (x & 15) | (y & 3) << 4 | cols << 9;
+    patch.cols = cols;
+    patch.inside = x >= 0 && y >= 0 && x + w <= W && y + h <= H;
+
+    // Overlap with the last patch
+    RecentPatch& last = recent[plane];
+    int from = last.col > col ? last.col : col, to = last.col_end < col_end ? last.col_end : col_end;
+    int top = last.strip > strip ? last.strip : strip, bottom = last.strip_end < strip_end ? last.strip_end : strip_end;
+    const int last_cols = last.col_end - last.col;
+    const uint16_t* const last_entries = last.entries;
+    const int last_col = last.col, last_strip = last.strip;
+    const bool old_bank = last.bank != now;
+    if (now - last.bank > 1 || !last.bank || from >= to) top = bottom = strip_end;
+    last = {out, (int16_t)col, (int16_t)col_end, (int16_t)strip, (int16_t)strip_end, now};
+
+    TilePiece* piece = bank.pieces + bank.piece_count;
+    uint32_t offset = slot * bank_bytes + bank.tiles * TILE_BYTES;
+    const uint32_t offset_before = offset;
+    source += strip * 4 * W + col * TILE_BYTES;
+    // Read columns c0 .. c1 - 1 of strips s0 .. s1 - 1
+    auto add_new = [&](int c0, int c1, int s0, int s1) __attribute__((always_inline)) {
+      const uint8_t* row = source + (s0 - strip) * 4 * W + (c0 - col) * TILE_BYTES;
+      uint16_t* entry = out + (s0 - strip) * cols + c0 - col;
+      const int count = c1 - c0;
+      for (int k = s1 - s0; k > 0; k--, row += 4 * W, entry += cols) {
+        piece->source = row;
+        piece->bytes = count * TILE_BYTES;
+        piece++;
+        for (int i = 0; i < count; i++, offset += TILE_BYTES) entry[i] = offset;
+      }
+    };
+    if (top >= bottom) {
+      add_new(col, col_end, strip, strip_end);
+    } else {
+      if (strip < top) add_new(col, col_end, strip, top);
+      if (bottom < strip_end) add_new(col, col_end, bottom, strip_end);
+      if (col < from) add_new(col, from, top, bottom);
+      if (to < col_end) add_new(to, col_end, top, bottom);
+      uint16_t* entry = out + (top - strip) * cols + from - col;
+      const uint16_t* old = last_entries + (top - last_strip) * last_cols + from - last_col;
+      const int count = to - from;
+      if (!old_bank) {
+        for (int k = bottom - top; k > 0; k--, entry += cols, old += last_cols)
+          for (int i = 0; i < count; i++) entry[i] = old[i];
+      } else {  // a patch of the previous bank may itself point one bank further back: read those tiles again
+        const uint32_t previous = (slot + BANKS - 1) % BANKS * bank_bytes;
+        for (int s = top; s < bottom; s++, entry += cols, old += last_cols)
+          for (int i = 0; i < count; i++) {
+            if (old[i] - previous < bank_bytes) entry[i] = old[i];
+            else add_new(from + i, from + i + 1, s, s + 1);
+          }
+      }
+    }
+    bank.piece_count = piece - bank.pieces;
+    bank.tiles += (offset - offset_before) / TILE_BYTES;
+  }
+
+  // Patches of a w x h block, in the order predict_patches() takes them
+  ELV_AI_M void add_block(TileBank& bank, const MotionInfo& motion, int x, int y, int w, int h) {
+    for (int l = first_list(motion); l <= last_list(motion); l++) {
+      const int mvx = motion.mv[l][0], mvy = motion.mv[l][1];
+      const int plane = refs[l] == refs[0] ? 0 : 2;
+      const int ax = mvx & 3 ? 2 : 0, ay = mvy & 3 ? 2 : 0;  // the filter needs 2 pixels before and 3 after
+      add_patch(bank, plane, refs[l], H, x + (mvx >> 2) - ax, y + (mvy >> 2) - ay, w + (ax ? 5 : 0), h + (ay ? 5 : 0));
+      add_patch(bank, plane + 1, refs[l] + W * H, H >> 1, (x / 2 + (mvx >> 3)) * 2, y / 2 + (mvy >> 3), w + (mvx & 7 ? 2 : 0),
+                h / 2 + (mvy & 7 ? 1 : 0));
+    }
+  }
+
+  // Fill the next bank.
+  ELV_FAST __attribute__((noinline)) void plan() {
+    TileBank& bank = work.banks[planned % BANKS];
+    bank.piece_count = bank.tiles = bank.used = bank.patch_count = 0;
+    while (next_mb < limit_mb) {
+      const int my = next_mb / mbw, mx = next_mb - my * mbw;
+      const RowInfo& info = work.info[my & 1];
+      const MotionInfo* m = &info.mi[1][1 + mx * 2];
+      if (info.flags[mx] & MB_INTRA) {
+        next_mb++;
+        continue;
+      }
+      const int run = info.run[mx];
+      const int need = run ? (run * NEED_PER_MB + NEED_EXTRA) << (m->ref == REF_BI) : NEED_SPLIT;
+      if (bank.tiles > BANK_TILES - need || bank.used > BANK_ENTRIES - need || bank.patch_count > BANK_PATCHES - NEED_PATCHES) break;
+      if (run) {
+        add_block(bank, *m, mx * 16, my * 16, run * 16, 16);
+        next_mb += run;
+      } else {
+        for_each_part(m, mi_stride, [&](int x, int y, int w, const MotionInfo& motion) { add_block(bank, motion, mx * 16 + x, my * 16 + y, w, 8); });
+        next_mb++;
+      }
+    }
+    bank.end_mb = next_mb;
+    planned++;
+  }
+
+  // Keep the DMA busy and the plan ahead of it. Called every now and then.
+  ELV_AI_M void pump() {
+    if (launched != done && mover.read_done(mover.ctx)) done = launched;
+    if (launched == done && launched != planned) {
+      const int i = launched++ % BANKS;
+      TileBank& bank = work.banks[i];
+      if (bank.tiles) mover.read(mover.ctx, bank.pieces, bank.piece_count, work.bank_data[i], bank.tiles * TILE_BYTES);
+      else done = launched;
+    }
+    if (planned - consumed < BANKS - 1 && next_mb < limit_mb) {
+      ELV_T(STAGE_PLAN);
+      plan();
+      ELV_T(STAGE_OTHER);
+    }
+  }
+
+  // Wait until the patches of `mb` are there.
+  ELV_AI_M void need(int mb) {
+    pump();
+    for (;;) {  // intra MBs may have used up the planned range without using any bank
+      while (planned == consumed) pump();
+      if (ELV_LIKELY(mb < work.banks[consumed % BANKS].end_mb)) break;
+      while (done <= consumed) pump();  // its slot must not be planned anew while the DMA fills it
+      consumed++;
+      cursor = work.banks[consumed % BANKS].patches;
+    }
+    if (done <= consumed) {
+      ELV_T(STAGE_OUTPUT);
+      while (done <= consumed) pump();
+      ELV_T(STAGE_OTHER);
+    }
+  }
+};
+
+// ---- Macroblock decoding ------------------------------------------------------------------------
 
 // Read the intra mode and predict the luma block. (bx, by): 4x4 position in the MB, n4: size in 4x4 units
 ELV_STAGE void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by, int n4, int log2n) {
@@ -554,133 +801,43 @@ ELV_AI void decode_transforms(FrameState& fs, Macroblock& mb) {
   }
 }
 
-// MB with a residual (which may still turn out empty)
-ELV_STAGE void decode_coded_macroblock(FrameState& fs, Macroblock& mb) {
-  const int ms = fs.mi_stride;
-  if (!mb.intra) {
-    decode_inter_prediction(fs, mb);
-  } else {
-    for (int i = 0; i < 4; i++) mb.mi[(i >> 1) * ms + (i & 1)].ref = REF_INTRA;
-  }
-  decode_transforms(fs, mb);
+// Predict a block of MBs that starts at mb, or a part of one.
+ELV_AI void predict_block(FrameState& fs, const Macroblock& mb, TileFeed& feed, const MotionInfo& motion, int x, int y, int w, int h) {
+  Work& work = fs.work;
+  predict_patches(motion, feed.cursor, work.bank_data[0], fs.W, fs.H, w, h, mb.y + y * fs.y_stride + x, fs.y_stride,
+                  mb.u + y / 2 * fs.c_stride + x / 2, mb.v + y / 2 * fs.c_stride + x / 2, fs.c_stride, work.scratch);
+  feed.cursor += motion.ref == REF_BI ? 4 : 2;
 }
 
-// Residual of the two MBs of a 32x32 block in this MB row; mb: the left one. Their prediction is pending in the run.
-ELV_STAGE void decode_block32_residual(FrameState& fs, Macroblock mb) {
+// Decode the pixels of one MB row; mb: its first MB. Runs are predicted in one piece when their first MB comes; the
+// residual of the later ones is added to what is already there.
+ELV_STAGE void decode_row(FrameState& fs, Macroblock mb, const RowInfo& info, TileFeed& feed) {
   Work& work = fs.work;
-  bool left_coded = false;
-  mb.intra = false;
-  for (int i = 0; i < 2; i++) {
-    const bool coded = fs.rc.bit(fs.c.block32_residual[work.skip_left + work.skip_top[mb.mx]]);
-    work.skip_left = work.skip_top[mb.mx] = !coded;
-    if (left_coded) fs.uniform[mb.mx] = 1;
-    if (coded) {
-      finish_run(fs, mb);
-      decode_transforms(fs, mb);
+  for (; mb.mx < fs.mbw; mb.mx++, mb.mi += 2, mb.y += 16, mb.u += 8, mb.v += 8, mb.has_left = true) {
+    const int mx = mb.mx, flags = info.flags[mx], run = info.run[mx];
+    if (!(flags & MB_INTRA)) {
+      if (run || flags & MB_SPLIT) {
+        feed.need(mb.my * fs.mbw + mx);
+        ELV_T(STAGE_MOTION);
+        if (run) {
+          predict_block(fs, mb, feed, mb.mi[0], 0, 0, run * 16, 16);
+        } else {
+          for_each_part(mb.mi, fs.mi_stride, [&](int x, int y, int w, const MotionInfo& motion) { predict_block(fs, mb, feed, motion, x, y, w, 8); });
+        }
+        ELV_T(STAGE_OTHER);
+      }
+      *(PixelWord*)work.mode_left = *(PixelWord*)&work.mode_top[mx * 4] = splat4(MODE_DC);
+      if (flags & MB_SKIP) {
+        if (fs.uniform[mx] == 2 && !fs.uniform[mx - 1]) fs.uniform[mx] = 1;  // the left MB turned out to have a residual
+        continue;
+      }
     }
-    left_coded = coded;
-    mb.mx++;
-    mb.mi += 2;
-    mb.y += 16;
-    mb.u += 8;
-    mb.v += 8;
+    if (fs.type != FRAME_I) feed.pump();
+    mb.intra = flags & MB_INTRA;
+    mb.has_top_right = mb.has_top && mx + 1 < fs.mbw;
+    decode_transforms(fs, mb);
+    if (fs.uniform[mx] == 2 && !fs.uniform[mx - 1]) fs.uniform[mx] = 1;
   }
-}
-
-// Kind of the 32x32 block whose upper left MB is mb, and in m[0] its motion. Read in the upper of its two MB rows.
-ELV_AI int read_block32(FrameState& fs, const Macroblock& mb) {
-  RangeDecoder& rc = fs.rc;
-  Contexts& c = fs.c;
-  uint8_t* const kind = fs.work.block32 + (mb.mx >> 1);  // still holds the block above
-  if (mb.mx + 1 >= fs.mbw || mb.my + 1 >= fs.work.mbh) return *kind = BLOCK32_NONE;
-  const int neighbors = (mb.mx && kind[-1]) + (*kind != 0);
-  if (!rc.bit(c.block32[neighbors])) return *kind = BLOCK32_NONE;
-
-  *kind = rc.bit(c.block32_coded) ? BLOCK32_CODED : BLOCK32_SKIP;
-  if (*kind == BLOCK32_SKIP || rc.bit(c.block32_merge)) {
-    int index = 0;
-    while (index < 3 && rc.bit(c.block32_merge_index[index])) index++;
-    MotionInfo candidates[4];
-    merge_list(mb.mi, fs.mi_stride, fs.type != FRAME_P, candidates, index, 4);
-    mb.mi[0] = candidates[index];
-  } else {
-    mb.mi[0] = read_part_motion(rc, c, mb.mi, fs.mi_stride, 0, 0, 4, fs.type);
-  }
-  return *kind;
-}
-
-// The half of a 32x32 block that lies in this MB row; mb: its left MB. Returns false if the MBs are coded one by one.
-ELV_STAGE bool decode_block32(FrameState& fs, Macroblock& mb) {
-  Work& work = fs.work;
-  const int mx = mb.mx, ms = fs.mi_stride;
-  MotionInfo* m = mb.mi;
-  int kind;
-  if (mb.my & 1) {
-    kind = work.block32[mx >> 1];
-    if (kind) m[0] = m[-ms];
-  } else {
-    kind = read_block32(fs, mb);
-  }
-  if (!kind) return false;
-
-  m[0].residual = RESIDUAL_NONE;
-  const MotionInfo motion = m[0];
-  m[1] = m[2] = m[3] = m[ms] = m[ms + 1] = m[ms + 2] = m[ms + 3] = motion;
-  add_to_run(fs, mb, motion, 2);
-  fs.uniform[mx + 1] = 2;
-  PixelWord* const mode_top = (PixelWord*)&work.mode_top[mx * 4];
-  *(PixelWord*)work.mode_left = mode_top[0] = mode_top[1] = splat4(MODE_DC);
-  work.intra_left = work.intra_top[mx] = work.intra_top[mx + 1] = 0;
-  if (kind == BLOCK32_SKIP) work.skip_left = work.skip_top[mx] = work.skip_top[mx + 1] = 1;
-  else decode_block32_residual(fs, mb);
-  return true;
-}
-
-ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
-  Work& work = fs.work;
-  RangeDecoder& rc = fs.rc;
-  Contexts& c = fs.c;
-  const int mx = mb.mx;
-
-  mb.skip = false;
-  mb.intra = true;
-  mb.tx = 0;
-  fs.uniform[mx] = 0;
-  if (fs.type != FRAME_I) {
-    mb.skip = rc.bit(c.skip[work.skip_left + work.skip_top[mx]]);
-    mb.intra = mb.skip ? false : rc.bit(c.intra[work.intra_left + work.intra_top[mx]]);
-  }
-  work.skip_left = work.skip_top[mx] = mb.skip;
-  work.intra_left = work.intra_top[mx] = mb.intra;
-
-  if (!mb.intra) {
-    PixelWord* const mode_left = (PixelWord*)work.mode_left;
-    PixelWord* const mode_top = (PixelWord*)&work.mode_top[mx * 4];
-    *mode_left = *mode_top = splat4(MODE_DC);
-  }
-  if (mb.skip) {
-    decode_skip(fs, mb);
-    return;
-  }
-  finish_run(fs, mb);  // intra prediction reads the pixels on the left
-  decode_coded_macroblock(fs, mb);
-}
-
-// Decode one MB row; mb: its first MB
-ELV_STAGE void decode_row(FrameState& fs, Macroblock mb, bool joined) {
-  while (mb.mx < fs.mbw) {
-    mb.has_top_right = mb.has_top && mb.mx + 1 < fs.mbw;
-    int count = 1;
-    if (joined && !(mb.mx & 1) && decode_block32(fs, mb)) count = 2;
-    else decode_macroblock(fs, mb);
-    mb.mx += count;
-    mb.mi += 2 * count;
-    mb.y += 16 * count;
-    mb.u += 8 * count;
-    mb.v += 8 * count;
-    mb.has_left = true;
-  }
-  finish_run(fs, mb);
 }
 
 // ---- Decoder ------------------------------------------------------------------------------------
@@ -707,11 +864,19 @@ ELV_FAST static void copy_words(PixelWord* dst, const PixelWord* src, int bytes)
 struct Decoder {
   Work* w;
   uint8_t* slot[NREF];
-  RowWorker worker;  // if worker.post = 0, decode() finishes the rows itself
+  TileMover mover;
 
   void init(Work* work, int W, int H, uint8_t* const* slots) {
     w = work;
-    worker = RowWorker();
+    mover = {0,
+             [](void*, const TilePiece* pieces, int count, uint8_t* dst, int) {
+               for (; count; count--, dst += pieces->bytes, pieces++) memcpy(dst, pieces->source, pieces->bytes);
+             },
+             [](void*) { return true; },
+             [](void*, uint8_t* dst, const uint8_t* src, int bytes) { memcpy(dst, src, bytes); },
+             [](void*) {}};
+    for (TileBank& bank : w->banks)
+      for (uint16_t& entry : bank.entries) entry = 0;
     w->W = W;
     w->H = H;
     w->mbw = W >> 4;
@@ -741,55 +906,31 @@ struct Decoder {
   // available: readable bytes from data (a frame running past the end of file is rejected)
   FrameInfo decode(const uint8_t* data, uint32_t available = 0xffffffffu);
 
-  // Filter a decoded MB row, write finished pixels to the frame slot, carry the rest to the next window.
-  void finish_row(int my);
-
  private:
-  // What finish_row() needs for the frame being decoded
-  uint8_t* out;
-  int qp, deblock;
-
-  void write_row(int my);
+  void write_row(uint8_t* slot, int my);
 };
 
-ELV_AI_M void Decoder::write_row(int my) {
+// Send the finished rows of the window to the slot, carry the rest to the next MB row.
+ELV_FAST inline void Decoder::write_row(uint8_t* slot, int my) {
   Work& work = *w;
   const int W = work.W, H = work.H;
   const bool first_row = my == 0, last_row = my == work.mbh - 1;
-  Work::Window& from = work.windows[my % ELV_NWIN];
-  Work::Window& to = work.windows[(my + 1) % ELV_NWIN];
+  mover.finish(mover.ctx);  // staging is free
 
-  for (int plane = 0; plane < 3; plane++) {
-    const int pending = plane ? 4 : 8;  // the bottom rows may still change in the next MB row
-    const int stride = plane ? W / 2 : W;
-    const int skipped = first_row ? pending : 0;  // on the first row the start of the window is empty
-    uint32_t* window = plane == 0 ? from.Y : plane == 1 ? from.U : from.V;
-    uint32_t* next_window = plane == 0 ? to.Y : plane == 1 ? to.U : to.V;
+  // The bottom 8 rows (4 in chroma) may still change in the next MB row; above the first MB row there is nothing.
+  const int skipped = first_row ? 8 : 0, rows = 16 + (last_row ? 8 : 0) - skipped, first = my * 16 - 8 + skipped;
+  uint8_t *Y = (uint8_t*)work.window.Y, *U = (uint8_t*)work.window.U, *V = (uint8_t*)work.window.V;
+  uint8_t *luma = work.staging, *chroma = luma + rows * W;
+  tile_luma(luma, Y + skipped * W, W, rows);
+  tile_chroma(chroma, U + skipped * W / 4, V + skipped * W / 4, W / 2, rows / 2);
+  mover.write(mover.ctx, slot + first * W, luma, rows * W);
+  mover.write(mover.ctx, slot + W * H + first * W / 2, chroma, rows * W / 2);
+  mover.write(mover.ctx, 0, 0, 0);
 
-    const int plane_offset = plane == 0 ? 0 : plane == 1 ? W * H : W * H * 5 / 4;
-    uint8_t* dst = out + plane_offset + (my * 2 * pending - pending + skipped) * stride;
-    const uint8_t* src = (const uint8_t*)window + skipped * stride;
-    const int bytes = (2 * pending + (last_row ? pending : 0) - skipped) * stride;
-    if (worker.write) worker.write(worker.ctx, dst, src, bytes);
-    else copy_words((PixelWord*)dst, (const PixelWord*)src, bytes);
-
-    if (!last_row) {
-      const uint8_t* tail = (const uint8_t*)window + 2 * pending * stride;
-      copy_words((PixelWord*)next_window, (const PixelWord*)tail, pending * stride);
-    }
-  }
-}
-
-ELV_FAST inline void Decoder::finish_row(int my) {
-  Work& work = *w;
-  Work::Window& window = work.windows[my % ELV_NWIN];
-  const int stride = work.W;
-  if (!worker.post) ELV_T(STAGE_DEBLOCK);
-  deblock_row((uint8_t*)window.Y + 8 * stride, (uint8_t*)window.U + 2 * stride, (uint8_t*)window.V + 2 * stride,
-              stride, work.mbw, my > 0, &window.mi[1][1], MAXW / 8 + 2, qp, deblock, window.uniform);
-  if (!worker.post) ELV_T(STAGE_OUTPUT);
-  write_row(my);
-  if (!worker.post) ELV_T(STAGE_OTHER);
+  if (last_row) return;
+  copy_words((PixelWord*)Y, (const PixelWord*)(Y + 16 * W), 8 * W);
+  copy_words((PixelWord*)U, (const PixelWord*)(U + 4 * W), 2 * W);
+  copy_words((PixelWord*)V, (const PixelWord*)(V + 4 * W), 2 * W);
 }
 
 ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t available) {
@@ -807,76 +948,74 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
   Work& work = *w;
   work.rc.init(data + HDR, f.size);
   if (f.type == FRAME_I)
-    for (int i = 0; i < 3; i++) reset(work.contexts[i]);
+    for (int i = 0; i < 3; i++) reset(work.contexts[i], i);
 
   const int W = work.W, H = work.H, mbw = work.mbw;
   const int mi_stride = MAXW / 8 + 2;
-  out = slot[f.store];
-  qp = f.qp;
-  deblock = f.db;
-  RefPic refs[2];
-  for (int i = 0; i < 2; i++) {
-    uint8_t* base = slot[data[5] >> (4 * i) & 15];
-    refs[i].plane[0] = base;
-    refs[i].plane[1] = base + W * H;
-    refs[i].plane[2] = base + W * H * 5 / 4;
-  }
-  FrameState fs = {work,   work.rc, work.contexts[f.type > FRAME_B ? FRAME_B : f.type],
-                   refs,   f.type,  QSTEP[f.qp],
-                   W,      H,       mbw,
-                   mi_stride, W,    W / 2,
-                   0,      {}};
+  const uint8_t* refs[2] = {slot[data[5] & 15], slot[data[5] >> 4]};
+  FrameState fs = {work,      work.rc, work.contexts[f.type > FRAME_B ? FRAME_B : f.type],
+                   f.type,    QSTEP[f.qp],
+                   W,         H,       mbw,
+                   mi_stride, W,       W / 2,
+                   0};
 
   // No neighbors above or left of the frame
   for (int i = 0; i < mi_stride; i++)
-    for (auto& window : work.windows)
-      window.mi[0][i].ref = window.mi[1][i].ref = window.mi[2][i].ref = REF_OUTSIDE;
+    for (RowInfo& info : work.info) info.mi[0][i].ref = info.mi[1][i].ref = info.mi[2][i].ref = REF_OUTSIDE;
   for (int i = 0; i <= mbw; i++) work.skip_top[i] = work.intra_top[i] = 0;
   for (uint8_t& kind : work.block32) kind = BLOCK32_NONE;
   for (int i = 0; i < W / 4; i++) work.mode_top[i] = MODE_DC;
 
   const bool joined = f.has_block32 && f.type != FRAME_I;
+  const bool inter = f.type != FRAME_I;
+  TileFeed feed(work, mover, refs, mi_stride);
+  read_row_headers(fs, work.info[0], 0, joined);
+  if (inter) feed.limit_mb = mbw;
+
+  uint8_t* const Y = (uint8_t*)work.window.Y + 8 * fs.y_stride;
+  uint8_t* const U = (uint8_t*)work.window.U + 4 * fs.c_stride;
+  uint8_t* const V = (uint8_t*)work.window.V + 4 * fs.c_stride;
+  const int mi_words = sizeof work.info[0].mi[0] / 4;
   for (int my = 0; my < work.mbh; my++) {
-    Work::Window& window = work.windows[my % ELV_NWIN];
-    fs.uniform = window.uniform;
-    uint8_t* Y = (uint8_t*)window.Y + 8 * fs.y_stride;
-    uint8_t* U = (uint8_t*)window.U + 4 * fs.c_stride;
-    uint8_t* V = (uint8_t*)window.V + 4 * fs.c_stride;
+    RowInfo &info = work.info[my & 1], &next = work.info[~my & 1];
+    if (my + 1 < work.mbh) {
+      copy_words((PixelWord*)next.mi[0], (const PixelWord*)info.mi[2], mi_words * 4);
+      // Any MBs of the row above that are not planned yet are intra; their info is about to be overwritten.
+      if (inter && feed.next_mb < my * mbw) feed.next_mb = my * mbw;
+      read_row_headers(fs, next, my + 1, joined);
+      if (inter) feed.limit_mb += mbw;
+    }
+    fs.uniform = info.uniform;
     const bool has_top = my > 0;
 
-    work.skip_left = work.intra_left = 0;
     for (int i = 0; i < 4; i++) work.mode_left[i] = MODE_DC;
     Macroblock mb;
     mb.mx = 0;
     mb.my = my;
-    mb.mi = &window.mi[1][1];
+    mb.mi = &info.mi[1][1];
     mb.y = Y;
     mb.u = U;
     mb.v = V;
     mb.has_left = false;
     mb.has_top = has_top;
-    decode_row(fs, mb, joined);
+    decode_row(fs, mb, info, feed);
 
     // Save the unfiltered last row for the next row's intra prediction, then filter.
     for (int plane = 0; plane < 3; plane++) {
       const uint8_t* last = plane == 0 ? Y + 15 * fs.y_stride : (plane == 1 ? U : V) + 7 * fs.c_stride;
       copy_words((PixelWord*)(work.top_rows[plane] + Work::TOP_START), (const PixelWord*)last, plane ? fs.c_stride : fs.y_stride);
     }
-    if (worker.post) {
-      worker.post(worker.ctx, my);
-      ELV_T(STAGE_OUTPUT);  // waiting for the other core
-      worker.wait(worker.ctx, my + 1 == work.mbh ? my : my + 1 - ELV_NWIN);
-      ELV_T(STAGE_OTHER);
-    } else {
-      finish_row(my);
-    }
-    Work::Window& next = work.windows[(my + 1) % ELV_NWIN];
-    const PixelWord* mi_from = (const PixelWord*)window.mi[2];
-    PixelWord* mi_to = (PixelWord*)next.mi[0];
-    static_assert(sizeof window.mi[0] % 4 == 0 && offsetof(Work::Window, mi) % 4 == 0, "copied as words");
-    for (int i = sizeof window.mi[0] / 4; i > 0; i--) *mi_to++ = *mi_from++;
-    for (int i = 0; i < mbw; i++) next.uniform[MAXW / 16 + i] = window.uniform[i];
+    ELV_T(STAGE_DEBLOCK);
+    deblock_row(Y, U, V, W, mbw, has_top, &info.mi[1][1], mi_stride, f.qp, f.db, info.uniform);
+    ELV_T(STAGE_OUTPUT);
+    write_row(slot[f.store], my);
+    ELV_T(STAGE_OTHER);
+
+    // Only now is it known which blocks of this row have a residual.
+    for (int i = 0; i < mi_stride; i++) next.mi[0][i].residual = info.mi[2][i].residual;
+    for (int i = 0; i < mbw; i++) next.uniform[MAXW / 16 + i] = info.uniform[i];
   }
+  mover.finish(mover.ctx);  // the next frame may refer to this slot
   return f;
 }
 

@@ -103,7 +103,8 @@ int main(int argc, char** argv) {
       return 1;
     }
     pos += info.size + elv::HDR;
-    waiting[info.disp].assign(slots[info.store], slots[info.store] + frame_bytes);
+    waiting[info.disp].resize(frame_bytes);
+    elv::untile_frame(waiting[info.disp].data(), slots[info.store], W, H);
     for (; !waiting.empty() && waiting.begin()->first == next; next++) {
       output.frame(waiting.begin()->second);
       waiting.erase(waiting.begin());

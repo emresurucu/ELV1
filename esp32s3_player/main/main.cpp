@@ -5,13 +5,12 @@
 //
 // Tasks and their files:
 //   reader.cpp         reader   (core 0)      file -> ring buffers in PSRAM; seeking
-//   decoder_tasks.cpp  decoder  (core 1)      video -> MB rows
-//                      row      (core 0)      MB row -> deblocking filter -> frame slot
+//   decoder_tasks.cpp  decoder  (core 1)      video -> frame slot
 //   audio.cpp          audio    (core 0)      packets -> PCM -> write_audio()
 //   screen.cpp         screen   (core 0, highest priority)  frame slot + UI -> RGB565 -> panel
 //   interface.cpp      UI       (app_main)    touch, statistics
 // Shared: player.h (state), packets.h (queues), source.h (file, seek index), board.h (expander, SD, touch),
-// memory_dma.h (PSRAM copies). decode.cpp holds the hot decoder code.
+// memory_dma.h (PSRAM copies for the screen). decode.cpp holds the hot decoder code.
 //
 // There is no full framebuffer: on every refresh the YUV slot is converted straight into the panel's
 // bounce buffer in internal RAM. Only the video itself is read from PSRAM. The refresh rate is an exact

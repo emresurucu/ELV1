@@ -1,7 +1,6 @@
 // Copies between PSRAM and internal RAM by DMA.
 //
-// Frames are written to PSRAM only by DMA and read for the screen only by DMA. The CPUs never wait
-// for PSRAM, and the cache is left to the decoder's reference frames.
+// Used for the screen; the decoder has its own (decoder/elv_dma.h). The CPUs never wait for frames in PSRAM.
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>

@@ -24,7 +24,7 @@
 
 #ifdef __ARM_NEON
 
-static int sad(const u8* a, int as, const u8* b, int bs, int w, int h) {
+static inline int sad(const u8* a, int as, const u8* b, int bs, int w, int h) {
   uint16x8_t sum = vdupq_n_u16(0);
   if (w == 16) {
     for (; h--; a += as, b += bs) sum = vpadalq_u8(sum, vabdq_u8(vld1q_u8(a), vld1q_u8(b)));
@@ -34,7 +34,7 @@ static int sad(const u8* a, int as, const u8* b, int bs, int w, int h) {
   return vaddlvq_u16(sum);
 }
 
-static void sad_quads(const u8* a, int as, const u8* b, int bs, int out[4]) {
+static inline void sad_quads(const u8* a, int as, const u8* b, int bs, int out[4]) {
   for (int half = 0; half < 2; half++) {
     uint16x8_t sum = vdupq_n_u16(0);
     for (int y = 0; y < 8; y++, a += as, b += bs) sum = vpadalq_u8(sum, vabdq_u8(vld1q_u8(a), vld1q_u8(b)));
@@ -43,7 +43,7 @@ static void sad_quads(const u8* a, int as, const u8* b, int bs, int out[4]) {
   }
 }
 
-static void sad8x4_x16(const u8* a, int as, const u8* b, int bs, uint16_t out[16]) {
+static inline void sad8x4_x16(const u8* a, int as, const u8* b, int bs, uint16_t out[16]) {
   uint16x8_t low = vdupq_n_u16(0), high = low;
   for (int y = 0; y < 4; y++, a += as, b += bs)
     for (int x = 0; x < 8; x++) {
@@ -55,7 +55,7 @@ static void sad8x4_x16(const u8* a, int as, const u8* b, int bs, uint16_t out[16
   vst1q_u16(out + 8, high);
 }
 
-static void hadamard8(int16x8_t r[8]) {
+static inline void hadamard8(int16x8_t r[8]) {
   for (int step = 4; step; step >>= 1)
     for (int i = 0; i < 8; i++) {
       if (i & step) continue;
@@ -65,7 +65,7 @@ static void hadamard8(int16x8_t r[8]) {
     }
 }
 
-static void transpose8x8(int16x8_t r[8]) {
+static inline void transpose8x8(int16x8_t r[8]) {
   int16x8_t a[8];
   int32x4_t b[8];
   for (int i = 0; i < 8; i += 2) {
@@ -83,7 +83,7 @@ static void transpose8x8(int16x8_t r[8]) {
   }
 }
 
-static int satd8x8(const u8* a, int as, const u8* b, int bs) {
+static inline int satd8x8(const u8* a, int as, const u8* b, int bs) {
   int16x8_t r[8];
   for (int i = 0; i < 8; i++)
     r[i] = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(a + i * as), vld1_u8(b + i * bs)));
@@ -95,20 +95,20 @@ static int satd8x8(const u8* a, int as, const u8* b, int bs) {
   return (vaddvq_u32(sum) + 4) >> 3;
 }
 
-static void average16(u8* dst, const u8* a, int as, const u8* b, int bs, int w, int h) {
+static inline void average16(u8* dst, const u8* a, int as, const u8* b, int bs, int w, int h) {
   for (; h--; dst += 16, a += as, b += bs) {
     if (w == 16) vst1q_u8(dst, vrhaddq_u8(vld1q_u8(a), vld1q_u8(b)));
     else         vst1_u8(dst, vrhadd_u8(vld1_u8(a), vld1_u8(b)));
   }
 }
 
-static void average_row(u8* dst, const u8* a, const u8* b, int n) {
+static inline void average_row(u8* dst, const u8* a, const u8* b, int n) {
   int x = 0;
   for (; x + 16 <= n; x += 16) vst1q_u8(dst + x, vrhaddq_u8(vld1q_u8(a + x), vld1q_u8(b + x)));
   for (; x < n; x++) dst[x] = (a[x] + b[x] + 1) >> 1;
 }
 
-static uint8x8_t half_pel8(const u8* a, const u8* b, const u8* c, const u8* d, const u8* e, const u8* f) {
+static inline uint8x8_t half_pel8(const u8* a, const u8* b, const u8* c, const u8* d, const u8* e, const u8* f) {
   int16x8_t sum = vreinterpretq_s16_u16(vaddl_u8(vld1_u8(a), vld1_u8(f)));
   sum = vmlaq_n_s16(sum, vreinterpretq_s16_u16(vaddl_u8(vld1_u8(c), vld1_u8(d))), 20);
   sum = vmlsq_n_s16(sum, vreinterpretq_s16_u16(vaddl_u8(vld1_u8(b), vld1_u8(e))), 5);
@@ -120,7 +120,7 @@ static uint8x8_t half_pel8(const u8* a, const u8* b, const u8* c, const u8* d, c
 static __m128i load16(const u8* p) { return _mm_loadu_si128((const __m128i*)p); }
 static __m128i load8(const u8* p) { return _mm_loadl_epi64((const __m128i*)p); }
 
-static int sad(const u8* a, int as, const u8* b, int bs, int w, int h) {
+static inline int sad(const u8* a, int as, const u8* b, int bs, int w, int h) {
   __m128i sum = _mm_setzero_si128();
   if (w == 16) {
     for (; h--; a += as, b += bs) sum = _mm_add_epi32(sum, _mm_sad_epu8(load16(a), load16(b)));
@@ -130,7 +130,7 @@ static int sad(const u8* a, int as, const u8* b, int bs, int w, int h) {
   return _mm_cvtsi128_si32(sum);
 }
 
-static void sad_quads(const u8* a, int as, const u8* b, int bs, int out[4]) {
+static inline void sad_quads(const u8* a, int as, const u8* b, int bs, int out[4]) {
   for (int half = 0; half < 2; half++) {
     __m128i sum = _mm_setzero_si128();
     for (int y = 0; y < 8; y++, a += as, b += bs) sum = _mm_add_epi32(sum, _mm_sad_epu8(load16(a), load16(b)));
@@ -139,7 +139,7 @@ static void sad_quads(const u8* a, int as, const u8* b, int bs, int out[4]) {
   }
 }
 
-static void sad8x4_x16(const u8* a, int as, const u8* b, int bs, uint16_t out[16]) {
+static inline void sad8x4_x16(const u8* a, int as, const u8* b, int bs, uint16_t out[16]) {
 #ifdef __SSE4_1__
   __m128i low = _mm_setzero_si128(), high = low;
   for (int y = 0; y < 4; y++, a += as, b += bs) {
@@ -154,7 +154,7 @@ static void sad8x4_x16(const u8* a, int as, const u8* b, int bs, uint16_t out[16
 #endif
 }
 
-static void transpose8x8(__m128i r[8]) {
+static inline void transpose8x8(__m128i r[8]) {
   __m128i a[8], b[8];
   for (int i = 0; i < 4; i++) {
     a[i * 2] = _mm_unpacklo_epi16(r[i * 2], r[i * 2 + 1]);
@@ -185,7 +185,7 @@ static inline __m128i abs16(__m128i v) {
 #endif
 }
 
-static int satd8x8(const u8* a, int as, const u8* b, int bs) {
+static inline int satd8x8(const u8* a, int as, const u8* b, int bs) {
   const __m128i zero = _mm_setzero_si128();
   auto row = [&](int i) {
     return _mm_sub_epi16(_mm_unpacklo_epi8(load8(a + i * as), zero), _mm_unpacklo_epi8(load8(b + i * bs), zero));
@@ -208,14 +208,14 @@ static int satd8x8(const u8* a, int as, const u8* b, int bs) {
   return (_mm_cvtsi128_si32(sum) + 2) >> 2;
 }
 
-static void average16(u8* dst, const u8* a, int as, const u8* b, int bs, int w, int h) {
+static inline void average16(u8* dst, const u8* a, int as, const u8* b, int bs, int w, int h) {
   for (; h--; dst += 16, a += as, b += bs) {
     if (w == 16) _mm_storeu_si128((__m128i*)dst, _mm_avg_epu8(load16(a), load16(b)));
     else         _mm_storel_epi64((__m128i*)dst, _mm_avg_epu8(load8(a), load8(b)));
   }
 }
 
-static void average_row(u8* dst, const u8* a, const u8* b, int n) {
+static inline void average_row(u8* dst, const u8* a, const u8* b, int n) {
   int x = 0;
   for (; x + 16 <= n; x += 16) _mm_storeu_si128((__m128i*)(dst + x), _mm_avg_epu8(load16(a + x), load16(b + x)));
   for (; x < n; x++) dst[x] = (a[x] + b[x] + 1) >> 1;
@@ -233,7 +233,7 @@ static __m128i half_pel8(const u8* a, const u8* b, const u8* c, const u8* d, con
 
 #endif
 
-static void half_pel_row(u8* dst, const u8* a, const u8* b, const u8* c, const u8* d, const u8* e, const u8* f, int n) {
+static inline void half_pel_row(u8* dst, const u8* a, const u8* b, const u8* c, const u8* d, const u8* e, const u8* f, int n) {
   int x = 0;
 #ifdef __ARM_NEON
   for (; x + 8 <= n; x += 8) vst1_u8(dst + x, half_pel8(a + x, b + x, c + x, d + x, e + x, f + x));
@@ -245,14 +245,14 @@ static void half_pel_row(u8* dst, const u8* a, const u8* b, const u8* c, const u
   for (; x < n; x++) dst[x] = clip_u8((a[x] - 5 * b[x] + 20 * c[x] + 20 * d[x] - 5 * e[x] + f[x] + 16) >> 5);
 }
 
-static int satd(const u8* a, int as, const u8* b, int bs, int w, int h) {
+static inline int satd(const u8* a, int as, const u8* b, int bs, int w, int h) {
   int sum = 0;
   for (int y = 0; y < h; y += 8)
     for (int x = 0; x < w; x += 8) sum += satd8x8(a + y * as + x, as, b + y * bs + x, bs);
   return sum;
 }
 
-static int satd4x4(const u8* a, int as, const u8* b, int bs) {
+static inline int satd4x4(const u8* a, int as, const u8* b, int bs) {
   int d[16];
   for (int y = 0; y < 4; y++)
     for (int x = 0; x < 4; x++) d[y * 4 + x] = a[y * as + x] - b[y * bs + x];
@@ -273,7 +273,7 @@ static int satd4x4(const u8* a, int as, const u8* b, int bs) {
 }
 
 // Frame sum of squared errors
-static int64_t sse(const u8* a, int as, const u8* b, int bs, int w, int h) {
+static inline int64_t sse(const u8* a, int as, const u8* b, int bs, int w, int h) {
   int64_t sum = 0;
   for (; h--; a += as, b += bs) {
     int row = 0;

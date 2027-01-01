@@ -102,8 +102,6 @@ ELV_STAGE void deblock_row(uint8_t* Y, uint8_t* U, uint8_t* V, int stride, int m
 #ifdef ELV_PIE
   const bool simd = alpha <= 120;  // thresholds fit in int8
   DeblockTables& tables = deblock_simd_tables(qp, db, simd ? alpha : 0, beta, simd ? tc_base : 0);
-#else
-  const bool simd = false;
 #endif
   // Two halves of 8 rows, with their strengths
   auto vertical_edge = [&](int bx, int upper, int lower) {

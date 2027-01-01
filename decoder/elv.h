@@ -76,23 +76,17 @@ enum IntraMode {
 
 // ---- Probability model --------------------------------------------------------------------------
 
-// A binary context. Uses the average of two counters, one adapting fast (1/16) and one slowly
-// (1/128); both hold the probability of "bit = 0" in 16 bits.
+// A binary context: the probability of "bit = 0" in 16 bits.
 struct BitModel {
-  uint16_t fast, slow;
+  uint16_t p;
 };
 
-ELV_AI uint32_t prob_zero12(const BitModel& m) { return (uint32_t(m.fast) + m.slow) >> 5; }
+ELV_AI uint32_t prob_zero12(const BitModel& m) { return m.p >> 4; }
+ELV_AI void adapt_to_zero(BitModel& m) { m.p += (65535 - m.p) >> 6; }
+ELV_AI void adapt_to_one(BitModel& m) { m.p -= m.p >> 6; }
 
-ELV_AI void adapt_to_zero(BitModel& m) {
-  m.fast += (65535 - m.fast) >> 4;
-  m.slow += (65535 - m.slow) >> 7;
-}
-
-ELV_AI void adapt_to_one(BitModel& m) {
-  m.fast -= m.fast >> 4;
-  m.slow -= m.slow >> 7;
-}
+// The part of the range that belongs to "bit = 0"
+ELV_AI uint32_t zero_bound(uint32_t range, const BitModel& m) { return (range >> 16) * m.p; }
 
 // Block class of the coefficient contexts (first index of the [4] dimension).
 enum BlockClass { CLASS_LUMA4, CLASS_LUMA8, CLASS_LUMA16, CLASS_CHROMA };
@@ -137,10 +131,15 @@ struct Contexts {
   BitModel block32_residual[3];    // [number of left+top MBs without residual]
 };
 
-inline void reset(Contexts& contexts) {
+// Probabilities at the start of a group, in 1/256; trained on a few films. [I, P, B][context]
+static ELV_TAB const uint8_t CONTEXT_START[3][sizeof(Contexts) / sizeof(BitModel)] = {
+#include "init_contexts.inc"
+};
+
+// type: I, P or B
+inline void reset(Contexts& contexts, int type) {
   BitModel* models = (BitModel*)&contexts;
-  for (unsigned i = 0; i < sizeof(contexts) / sizeof(BitModel); i++)
-    models[i].fast = models[i].slow = 32768;
+  for (unsigned i = 0; i < sizeof(contexts) / sizeof(BitModel); i++) models[i].p = CONTEXT_START[type][i] << 8;
 }
 
 // ---- Coefficient context selection --------------------------------------------------------------

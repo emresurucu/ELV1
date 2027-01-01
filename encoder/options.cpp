@@ -19,7 +19,6 @@ void parse_options(int argc, char** argv) {
     else if (name == "-tick")  opt.tick_cycles = atof(value()) * 1e6;
     else if (name == "-min")   opt.min_psnr = atof(value());
     else if (name == "-scalar") { SIMD = false; cost_model = SCALAR; }
-    else if (name == "-simd")  {}  // now the default
     else if (name == "-lb")    sscanf(value(), "%f,%f", &opt.lambda_b, &opt.lambda_b_nonref);
     else if (name == "-b32")   opt.block32 = atoi(value());
     else if (name == "-g")     opt.gop = std::max(1, atoi(value()));

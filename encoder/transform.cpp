@@ -194,7 +194,7 @@ void CoefCosts::build(const Contexts& c, int cls) {
 // Scan index of the last coefficient whose magnitude exceeds the threshold, -1 if there is none
 static int last_above(const int16_t* coefs, int log2n, int threshold) {
   static u8 scan_index[3][256];
-  static const bool ready = [] {
+  [[maybe_unused]] static const bool ready = [] {
     for (int size = 0; size < 3; size++)
       for (int i = 0; i < 16 << (2 * size); i++) scan_index[size][scan_table(size + 2)[i]] = i;
     return true;
