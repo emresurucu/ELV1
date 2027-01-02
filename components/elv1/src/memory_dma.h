@@ -1,45 +1,28 @@
 // Copies between PSRAM and internal RAM by DMA.
 //
-// Used for the screen; the decoder has its own (decoder/elv_dma.h). The CPUs never wait for frames in PSRAM.
+// Used for rgb565.cpp; the decoder has its own (decoder/elv_dma.h). The CPUs never wait for frames in PSRAM.
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
 
 #include <initializer_list>
 
+#include "elv_dma.h"
 #include "esp_attr.h"
-#include "esp_private/gdma.h"
-#include "hal/dma_types.h"
 
 class MemoryDma {
  public:
-  // Priority is left at 0, the same as the panel's own DMA channel; outranking that one starves the screen.
-  void init() {
-    gdma_channel_alloc_config_t tx_config = {}, rx_config = {};
-    tx_config.direction = GDMA_CHANNEL_DIRECTION_TX;
-    ESP_ERROR_CHECK(gdma_new_ahb_channel(&tx_config, &tx_));
-    rx_config.direction = GDMA_CHANNEL_DIRECTION_RX;
-    rx_config.sibling_chan = tx_;
-    ESP_ERROR_CHECK(gdma_new_ahb_channel(&rx_config, &rx_));
-    gdma_transfer_config_t transfer = {};
-    transfer.max_data_burst_size = 64;
-    transfer.access_ext_mem = true;
+  esp_err_t init() {
+    esp_err_t error = copy_.init();
     gdma_strategy_config_t strategy = {};
     strategy.auto_update_desc = true;
-    // Memory-to-memory copy also needs a peripheral ID: take one of the free ones
-    uint32_t free_ids = 0;
-    ESP_ERROR_CHECK(gdma_get_free_m2m_trig_id_mask(tx_, &free_ids));
-    gdma_trigger_t trigger = GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_M2M, 0);
-    trigger.instance_id = __builtin_ctz(free_ids);
-    for (auto channel : {rx_, tx_}) {
-      ESP_ERROR_CHECK(gdma_connect(channel, trigger));
-      ESP_ERROR_CHECK(gdma_config_transfer(channel, &transfer));
-      ESP_ERROR_CHECK(gdma_apply_strategy(channel, &strategy));
+    for (auto channel : {copy_.rx, copy_.tx}) {
+      if (error == ESP_OK) error = gdma_apply_strategy(channel, &strategy);
+      if (error == ESP_OK) error = gdma_set_priority(channel, 1);  // above the decoder, below the panel
     }
+    return error;
   }
-  void set_priority(int priority) {  // lower than the panel's
-    for (auto channel : {rx_, tx_}) ESP_ERROR_CHECK(gdma_set_priority(channel, priority));
-  }
+  void release() { copy_.release(); }
   // Queue copies, then start them together. When writing to PSRAM, dst and n are multiples of 64.
   void IRAM_ATTR add(void* dst, const void* src, uint32_t n) {
     for (uint32_t offset = 0; offset < n; count_++) {
@@ -59,8 +42,8 @@ class MemoryDma {
     last_ = &out_[count_ - 1];
     count_ = 0;
     __sync_synchronize();
-    gdma_start(rx_, (intptr_t)out_);
-    gdma_start(tx_, (intptr_t)in_);
+    gdma_start(copy_.rx, (intptr_t)out_);
+    gdma_start(copy_.tx, (intptr_t)in_);
   }
   void IRAM_ATTR wait() const {
     while (last_ && last_->dw0.owner == DMA_DESCRIPTOR_BUFFER_OWNER_DMA) {}
@@ -75,7 +58,7 @@ class MemoryDma {
     descriptor.buffer = buffer;
     descriptor.next = nullptr;
   }
-  gdma_channel_handle_t tx_ = nullptr, rx_ = nullptr;
+  elv::CopyChannels copy_;
   dma_descriptor_t in_[MAX_DESCRIPTORS], out_[MAX_DESCRIPTORS];
   volatile dma_descriptor_t* volatile last_ = nullptr;
   int count_ = 0;

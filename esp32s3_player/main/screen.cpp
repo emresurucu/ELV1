@@ -1,4 +1,4 @@
-// Panel output: frame slot + UI -> RGB565 -> bounce buffers.
+// Panel output: frame + UI -> bounce buffers.
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -12,139 +12,63 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
-#include "hal/gdma_ll.h"
-#include "memory_dma.h"
 #include "player.h"
 #include "ui.h"
 
 static const int LCD_TOTAL_W = LCD_W + 20, LCD_TOTAL_H = LCD_H + 20;  // including blanking
-static const int BOUNCE_LINES = 8;  // one row of chroma tiles (elv_tiles.h); must divide LCD_H
-static DRAM_ATTR MemoryDma screen_dma;
-
-// yuv_rgb565.S: BT.601, 16-235 range
-extern "C" void yuv_chroma_line(int8_t* out, const uint8_t* uv, int n, const void* k);
-extern "C" void yuv_rgb_line(uint16_t* out, const uint8_t* y, const int8_t* chroma, int n, const void* k);
-
-#define REPEAT4(v) (int8_t)(v), (int8_t)(v), (int8_t)(v), (int8_t)(v)
-#define REPEAT16(v) {REPEAT4(v), REPEAT4(v), REPEAT4(v), REPEAT4(v)}
-static DRAM_ATTR const int8_t YUV_CONST[11][16] ELV_ALIGN16 = {
-  REPEAT16(102), REPEAT16(-25), REPEAT16(-52), REPEAT16(1), REPEAT16(128), REPEAT16(21),
-  REPEAT16(2), REPEAT16(0xF8), REPEAT16(4), REPEAT16(16), REPEAT16(0xE0),
-};
-
-// Video lines within BOUNCE_LINES panel lines. While one is converted, DMA fetches the next.
-struct Strip {
-  uint8_t* data;  // two rows of luma tiles, one of chroma tiles
-  const uint8_t* pixels;
-  int first, rows;  // first video line and count: BOUNCE_LINES, or 0 outside the video
-};
-static Strip strips[2];
-static int next_strip;  // strip next in turn, fetched or being fetched
-
-static void IRAM_ATTR fetch_strip(const uint8_t* pixels, int first, int rows) {
-  const int W = video_w, H = video_h;
-  Strip& strip = strips[next_strip];
-  strip.pixels = pixels;
-  strip.first = first;
-  strip.rows = rows;
-  if (!pixels || rows <= 0) return;
-  screen_dma.add(strip.data, pixels + first * W, rows * W);
-  screen_dma.add(strip.data + rows * W, pixels + W * H + first / 2 * W, rows / 2 * W);
-  screen_dma.start();
-}
-
-// Convert lines y and y+1 of a fetched strip (y even). out: first video pixel in the panel line
-static void IRAM_ATTR convert_two_lines(const Strip& strip, int y, uint16_t* out) {
-  static int8_t chroma[elv::MAXW * 3 + 96] ELV_ALIGN16;
-  // SIMD writes only to 16-byte aligned addresses (low bits are ignored). The panel driver's buffers
-  // are 4-byte aligned; writing straight into them would shift the strips sideways.
-  static uint16_t line[elv::MAXW] ELV_ALIGN16;
-  const int W = video_w;
-  yuv_chroma_line(chroma, strip.data + strip.rows * W + y / 2 * 16, (W + 16) / 32, YUV_CONST);
-  for (int k = 0; k < 2; k++) {
-    yuv_rgb_line(line, strip.data + (y >> 2) * 4 * W + ((y + k) & 3) * 16, chroma, W / 16, YUV_CONST);
-    memcpy(out + k * LCD_W, line, W * 2);
-  }
-}
+static const int BOUNCE_LINES = 8;  // elv_rgb565() works in steps of 8 rows; must divide LCD_H
 
 static int64_t next_due;  // display time of the next frame, µs
 
 // At the start of a refresh, advance to the next frame if due. If it is not ready, the old one stays
 // on screen and the whole schedule (audio included) slips by that much.
 static void advance_frame() {
-  stats.refreshes = stats.refreshes + 1;
-  if (flushing) return;
+  static bool was_paused, stalled;
+  screen_stats.refreshes = screen_stats.refreshes + 1;
   const int64_t now = esp_timer_get_time();
-  const int next = shown_frame + 1;
-  static bool was_paused;
-  if (paused && next > 0) {
+  if (paused && !elv_seeking(film) && screen_stats.shown) {
     was_paused = true;
     return;
   }
-  if (was_paused) next_due = now;
+  if (was_paused || elv_seeking(film)) next_due = now;
   was_paused = false;
-  if (next == 0 && decoded_frames < PREROLL_FRAMES) return;
-  const int64_t period = 1000000LL * fps_den / fps_num;
-  if (next == 0) next_due = now;
   if (now + 500000 / refresh_hz < next_due) return;  // half a refresh of slack
-
-  static int stalled_frame = -1;
-  const ReadyFrame& frame = ready[next % READY_COUNT];
-  if (frame.number != next) {
-    if (stalled_frame != next) {
-      stalled_frame = next;
-      stats.stalls = stats.stalls + 1;
-    }
+  if (!elv_next_frame(film)) {
+    if (!stalled && screen_stats.shown && !elv_seeking(film)) elv_count_late(film);
+    stalled = true;
     return;
   }
-  shown_pixels = frame.pixels;
-  shown_frame = next;
-  next_due = (stalled_frame == next ? now : next_due) + period;
+  screen_stats.shown = screen_stats.shown + 1;
+  next_due = (stalled ? now : next_due) + 1000000LL * info.fps_den / info.fps_num;
+  stalled = false;
 }
 
-// Start fetching the video lines within the BOUNCE_LINES panel lines starting at first_line. LCD_H and video_h are
-// multiples of 16, so the video starts at a multiple of 8 lines and a strip is always whole tiles.
-static void IRAM_ATTR fetch_lines(int first_line) {
-  const int top = (LCD_H - video_h) / 2;
-  const int first = first_line > top ? first_line - top : 0;
-  const int end = first_line + BOUNCE_LINES - top < video_h ? first_line + BOUNCE_LINES - top : video_h;
-  fetch_strip(shown_pixels, first, end - first);
+// Is any of the film visible in the BOUNCE_LINES lines starting at first_line? LCD_H and the film's height are multiples of
+// 16, so the film starts at a multiple of 8 lines.
+static inline bool film_visible(int first_line, bool controls) {
+  const int row = first_line - (LCD_H - info.height) / 2;
+  return row >= 0 && row < info.height &&
+         !(controls && ui_covers(first_line) && ui_covers(first_line + BOUNCE_LINES - 1));
 }
 
 // Fill the bounce buffer with the panel lines starting at first_pixel.
-// Returns the cycles spent waiting for the DMA that fetches the video lines.
-static uint32_t IRAM_ATTR fill_bounce(uint16_t* out, int first_pixel) {
+static void IRAM_ATTR fill_bounce(uint16_t* out, int first_pixel) {
   const int first_line = first_pixel / LCD_W;
-  const int top = (LCD_H - video_h) / 2, left = (LCD_W - video_w) / 2;
-  const int right = LCD_W - left - video_w;
-  if (first_pixel == 0) {
-    advance_frame();
-    fetch_lines(0);
+  const int top = (LCD_H - info.height) / 2, left = (LCD_W - info.width) / 2;
+  if (first_pixel == 0) advance_frame();
+  const bool controls = controls_visible;
+  if (film_visible(first_line, controls)) {
+    if (info.width < LCD_W) memset(out, 0, BOUNCE_LINES * LCD_W * 2);
+    elv_rgb565(film, first_line - top, BOUNCE_LINES, out + left, LCD_W, false);
+  } else {
+    if (!controls) memset(out, 0, BOUNCE_LINES * LCD_W * 2);
+    if (film_visible(first_line + BOUNCE_LINES, controls)) elv_rgb565(film, first_line + BOUNCE_LINES - top, 0, nullptr, 0, false);
   }
-  const uint32_t wait_start = esp_cpu_get_cycle_count();
-  screen_dma.wait();
-  const uint32_t waited = esp_cpu_get_cycle_count() - wait_start;
-  const Strip& strip = strips[next_strip];
-  next_strip ^= 1;
-  if (first_line + BOUNCE_LINES < LCD_H) fetch_lines(first_line + BOUNCE_LINES);
-  for (int i = 0; i < BOUNCE_LINES; i += 2, out += 2 * LCD_W) {
-    const int y = first_line + i - top;
-    if (controls_visible && ui_covers(first_line + i)) {
-      ui_draw_line(first_line + i, out);
-      ui_draw_line(first_line + i + 1, out + LCD_W);
-      continue;
+  if (controls)
+    for (int i = 0; i < BOUNCE_LINES; i++) {
+      if (ui_covers(first_line + i)) ui_draw_line(first_line + i, out + i * LCD_W);
+      else if (!film_visible(first_line, controls)) memset(out + i * LCD_W, 0, LCD_W * 2);
     }
-    if (!strip.pixels || y < strip.first || y >= strip.first + strip.rows) {
-      memset(out, 0, 2 * LCD_W * 2);
-      continue;
-    }
-    for (int k = 0; k < 2; k++) {
-      memset(out + k * LCD_W, 0, left * 2);
-      memset(out + k * LCD_W + left + video_w, 0, right * 2);
-    }
-    convert_two_lines(strip, y - strip.first, out + left);
-  }
-  return waited;
 }
 
 // The ISR only reports the emptied buffer; SIMD cannot be used in an ISR, so a task does the work.
@@ -175,18 +99,17 @@ static void IRAM_ATTR screen_task(void*) {
     BounceRequest request;
     xQueueReceive(bounce_requests, &request, portMAX_DELAY);
     const uint32_t start = esp_cpu_get_cycle_count();
-    const uint32_t waited = fill_bounce(request.buffer, request.first_pixel);
+    fill_bounce(request.buffer, request.first_pixel);
     const uint32_t end = esp_cpu_get_cycle_count();
-    stats.fill_cycles = stats.fill_cycles + (end - start);
+    screen_stats.fill_cycles = screen_stats.fill_cycles + (end - start);
     // Must be ready before the panel finishes the other buffer (about BOUNCE_LINES line times)
     const uint32_t delay = end - request.requested_at;
-    if (delay > stats.fill_delay_max) {
-      stats.fill_delay_max = delay;
-      stats.slowest_start = start - request.requested_at;
-      stats.slowest_wait = waited;
-      stats.slowest_line = request.first_pixel / LCD_W;
+    if (delay > screen_stats.fill_delay_max) {
+      screen_stats.fill_delay_max = delay;
+      screen_stats.slowest_start = start - request.requested_at;
+      screen_stats.slowest_line = request.first_pixel / LCD_W;
     }
-    if (delay > 240000000u / refresh_hz * BOUNCE_LINES / LCD_TOTAL_H) stats.late_fills = stats.late_fills + 1;
+    if (delay > 240000000u / refresh_hz * BOUNCE_LINES / LCD_TOTAL_H) screen_stats.late_fills = screen_stats.late_fills + 1;
   }
 }
 
@@ -196,6 +119,7 @@ void init_screen() {
   ui_init();
   // Refresh: smallest multiple of the film frame rate reaching 45 Hz. The panel does not accept 25 Hz
   // reliably and may drop into its own color test.
+  const int fps_num = info.fps_num, fps_den = info.fps_den;
   const int multiple = (45 * fps_den + fps_num - 1) / fps_num;
   refresh_hz = fps_num * multiple / fps_den;
   bounce_requests = xQueueCreate(8, sizeof(BounceRequest));
@@ -226,21 +150,4 @@ void init_screen() {
   ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel, &callbacks, nullptr));
   ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
   ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-  // The screen and the SD card go before the decoder. Without this the decoder's traffic starves the SD card's channel
-  // and reads fail. The drivers do not expose the channels of the panel and the card, so look them up.
-  for (int i = 0; i < SOC_GDMA_PAIRS_PER_GROUP_MAX; i++) {
-    if (GDMA.channel[i].in.peri_sel.sel == SOC_GDMA_TRIG_PERIPH_SPI2) gdma_ll_rx_set_priority(&GDMA, i, 3);
-    if (GDMA.channel[i].out.peri_sel.sel == SOC_GDMA_TRIG_PERIPH_SPI2) gdma_ll_tx_set_priority(&GDMA, i, 3);
-    if (GDMA.channel[i].out.peri_sel.sel == SOC_GDMA_TRIG_PERIPH_LCD0) gdma_ll_tx_set_priority(&GDMA, i, 2);
-  }
-  screen_dma.set_priority(1);
-}
-
-bool init_screen_buffers() {
-  for (auto& strip : strips) {
-    strip.data = (uint8_t*)heap_caps_aligned_alloc(16, video_w * BOUNCE_LINES * 3 / 2 + elv::TILE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!strip.data) return false;
-  }
-  screen_dma.init();
-  return true;
 }

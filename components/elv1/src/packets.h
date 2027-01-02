@@ -22,6 +22,10 @@ class PacketQueue {
     queue_ = xQueueCreate(max_packets, sizeof(Packet));
     return memory_ && queue_;
   }
+  void free() {
+    heap_caps_free(memory_);
+    if (queue_) vQueueDelete(queue_);
+  }
   // nullptr if no space. The returned space is queued by commit().
   uint8_t* reserve(uint32_t size) {
     if (size > capacity_ || !uxQueueSpacesAvailable(queue_)) return nullptr;
@@ -37,7 +41,8 @@ class PacketQueue {
     Packet packet = {memory_ + reserved_ % capacity_, size, head_, number, first, restart};
     xQueueSend(queue_, &packet, portMAX_DELAY);
   }
-  void pop(Packet& packet) { xQueueReceive(queue_, &packet, portMAX_DELAY); }
+  // false if there was none for a while
+  bool pop(Packet& packet) { return xQueueReceive(queue_, &packet, pdMS_TO_TICKS(50)); }
   void release(const Packet& packet) { tail_ = packet.end; }
   bool drained() const { return head_ == tail_; }
   int count() const { return uxQueueMessagesWaiting(queue_); }
@@ -49,4 +54,3 @@ class PacketQueue {
   volatile uint32_t tail_ = 0;
   QueueHandle_t queue_ = nullptr;
 };
-extern PacketQueue video_packets, audio_packets;

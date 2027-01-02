@@ -1,0 +1,10 @@
+menu "ELV1 video"
+
+    config ELV1_MAX_WIDTH
+        int "Widest video, pixels"
+        range 16 2048
+        default 800
+        help
+            A multiple of 16. Smaller values save internal RAM.
+
+endmenu

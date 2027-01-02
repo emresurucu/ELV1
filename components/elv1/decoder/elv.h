@@ -42,6 +42,7 @@ enum {
   FILE_HDR = 32,    // file header, bytes
   GROUP_HDR = 20,   // group header, bytes
   MAX_GROUP_AUDIO = 100000,  // audio of one group, bytes; must fit in the player's buffer
+  MAX_SOUND_PACKET = 1300,   // bytes
   SLOT_PAD = 64,    // SIMD reads overrun the slot end by up to 47 bytes; this padding covers it
   SLOT_ALIGN = 64,
 };

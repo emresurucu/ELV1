@@ -1,11 +1,8 @@
 idf_component_register(
-  SRCS "main.cpp" "board.cpp" "source.cpp" "reader.cpp" "decoder_tasks.cpp" "audio.cpp" "screen.cpp" "interface.cpp" "decode.cpp" "ui.cpp" "yuv_rgb565.S" "../../decoder/elv_pie.S"
-  INCLUDE_DIRS "." "../../decoder"
+  SRCS "main.cpp" "board.cpp" "screen.cpp" "interface.cpp" "ui.cpp"
+  INCLUDE_DIRS "."
   LDFRAGMENTS linker.lf
-  REQUIRES elv_audio esp_lcd esp_driver_i2c esp_driver_sdspi esp_driver_spi esp_driver_gpio esp_driver_tsens fatfs sdmmc
-           esp_partition esp_timer esp_mm heap spi_flash)
+  REQUIRES elv1 esp_lcd esp_driver_i2c esp_driver_sdspi esp_driver_spi esp_driver_gpio esp_driver_tsens fatfs sdmmc
+           esp_timer heap)
 
-target_compile_options(${COMPONENT_LIB} PRIVATE
-  -O3 -fno-schedule-insns -fwrapv -Wno-misleading-indentation -Wno-missing-field-initializers)
-
-target_compile_definitions(${COMPONENT_LIB} PRIVATE ELV_PIE ELV_MAXW=800)
+target_compile_options(${COMPONENT_LIB} PRIVATE -O3 -Wno-missing-field-initializers)

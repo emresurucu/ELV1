@@ -1,0 +1,8 @@
+# Keep the decoder and color conversion in internal RAM. With the decoder in flash, the 32 KB instruction cache shared by
+# both cores is not enough: 800x448 drops to 21 fps.
+[mapping:elv1]
+archive: lib@COMPONENT_NAME@.a
+entries:
+    elv_decode (noflash)
+    elv_pie (noflash)
+    yuv_rgb565 (noflash)

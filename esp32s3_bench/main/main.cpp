@@ -15,10 +15,8 @@
 #include "freertos/task.h"
 
 #include "elv_audio.h"
-#include "elv_dec.h"
+#include "elv_decode.h"
 #include "elv_dma.h"
-
-elv::FrameInfo decode_frame(elv::Decoder& decoder, const uint8_t* data, size_t size);  // the player's decode.cpp
 
 static const int64_t CPU_HZ = 240000000;
 static const int FPS = 24;
@@ -229,7 +227,7 @@ static void bench_task_main(void*) {
       vTaskDelete(nullptr);
       return;
     }
-    tile_dma.init();
+    ESP_ERROR_CHECK(tile_dma.init());
     measure_video("1 video");
   } else {
     printf("no ELV5 file in the video partition\n");

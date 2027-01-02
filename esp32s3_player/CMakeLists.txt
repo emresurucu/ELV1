@@ -1,4 +1,4 @@
 cmake_minimum_required(VERSION 3.16)
-set(EXTRA_COMPONENT_DIRS "../esp32s3_bench/components")
+set(EXTRA_COMPONENT_DIRS "../components")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(elv1_player)

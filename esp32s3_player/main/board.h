@@ -2,14 +2,14 @@
 #pragma once
 #include <stdint.h>
 
+#include "sd_protocol_types.h"
+
 // CH422G expander. Addresses double as registers: 0x24 = config, 0x38 = EXIO outputs.
 enum { EXIO_TOUCH_RST = 1 << 1, EXIO_BACKLIGHT = 1 << 2, EXIO_LCD_RST = 1 << 3, EXIO_SD_CS = 1 << 4 };
 void init_expander();
 void set_outputs(uint8_t exio);
 
-bool mount_sd();
-// After a read error. ESP-IDF 5.5 leaves the card in the middle of a multi-block read, where it refuses other commands.
-void stop_sd_read();
+const sdmmc_card_t* mount_sd();  // nullptr if there is no card
 
 void init_touch();
 // false if no new sample; else pressed and (if pressed) x, y are updated.

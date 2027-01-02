@@ -2,7 +2,7 @@
 // The CPU only builds descriptor lists. Needs ESP-IDF; the rest of the decoder does not.
 //
 //   static DRAM_ATTR elv::TileDma dma;      // must be in internal RAM, like Work (MALLOC_CAP_DMA)
-//   dma.init();
+//   ESP_ERROR_CHECK(dma.init());
 //   decoder.init(&work, W, H, slots);
 //   decoder.mover = dma.mover();
 //
@@ -20,10 +20,61 @@
 
 namespace elv {
 
+// A memory-to-memory copy occupies the ID of a peripheral. Start with the ones that are needed least, so that SPI, I2S and
+// the LCD can still be started later.
+inline gdma_trigger_t copy_trigger(gdma_channel_handle_t channel) {
+  uint32_t free_ids = 0;
+  gdma_get_free_m2m_trig_id_mask(channel, &free_ids);
+  gdma_trigger_t trigger = GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_M2M, 0);
+  for (const int id : {SOC_GDMA_TRIG_PERIPH_SPI3, SOC_GDMA_TRIG_PERIPH_I2S1, SOC_GDMA_TRIG_PERIPH_UHCI0,
+                       SOC_GDMA_TRIG_PERIPH_ADC0, SOC_GDMA_TRIG_PERIPH_RMT0})
+    if (free_ids >> id & 1) trigger.instance_id = id;
+  return trigger;
+}
+
+// A pair of channels that copies memory. rx: into the destination
+struct CopyChannels {
+  gdma_channel_handle_t rx = nullptr, tx = nullptr;
+
+  esp_err_t init() {
+    gdma_channel_alloc_config_t tx_config = {}, rx_config = {};
+    tx_config.direction = GDMA_CHANNEL_DIRECTION_TX;
+    tx_config.flags.reserve_sibling = 1;
+    esp_err_t error = gdma_new_ahb_channel(&tx_config, &tx);
+    if (error != ESP_OK) return error;
+    rx_config.direction = GDMA_CHANNEL_DIRECTION_RX;
+    rx_config.sibling_chan = tx;
+    error = gdma_new_ahb_channel(&rx_config, &rx);
+    if (error != ESP_OK) return error;
+    const gdma_trigger_t trigger = copy_trigger(tx);
+    gdma_transfer_config_t transfer = {};
+    transfer.max_data_burst_size = 64;
+    transfer.access_ext_mem = true;
+    for (auto channel : {rx, tx}) {
+      error = gdma_connect(channel, trigger);
+      if (error == ESP_OK) error = gdma_config_transfer(channel, &transfer);
+      if (error != ESP_OK) return error;
+    }
+    return ESP_OK;
+  }
+  void release() {
+    for (auto channel : {rx, tx})
+      if (channel) {
+        gdma_disconnect(channel);
+        gdma_del_channel(channel);
+      }
+    rx = tx = nullptr;
+  }
+};
+
 struct TileDma {
-  void init() {
-    reader.init();
-    writer.init();
+  esp_err_t init() {
+    const esp_err_t error = reader.init();
+    return error == ESP_OK ? writer.init() : error;
+  }
+  void release() {
+    reader.copy.release();
+    writer.copy.release();
   }
   TileMover mover();
 
@@ -33,33 +84,16 @@ struct TileDma {
     WRITE_PARTS = 2 * (16 * MAXW / MAX_PART + 1),  // luma and chroma of 16 rows
   };
 
-  // No priority is set (0): the player gives the screen's channels a higher one.
   struct Channel {
     int rx, tx;
-    void init() {
-      gdma_channel_handle_t tx_handle, rx_handle;
-      gdma_channel_alloc_config_t tx_config = {}, rx_config = {};
-      tx_config.direction = GDMA_CHANNEL_DIRECTION_TX;
-      tx_config.flags.reserve_sibling = 1;
-      ESP_ERROR_CHECK(gdma_new_ahb_channel(&tx_config, &tx_handle));
-      rx_config.direction = GDMA_CHANNEL_DIRECTION_RX;
-      rx_config.sibling_chan = tx_handle;
-      ESP_ERROR_CHECK(gdma_new_ahb_channel(&rx_config, &rx_handle));
-      // Memory-to-memory copy also needs a peripheral ID: take one of the free ones
-      uint32_t free_ids = 0;
-      ESP_ERROR_CHECK(gdma_get_free_m2m_trig_id_mask(tx_handle, &free_ids));
-      gdma_trigger_t trigger = GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_M2M, 0);
-      trigger.instance_id = __builtin_ctz(free_ids);
-      gdma_transfer_config_t transfer = {};
-      transfer.max_data_burst_size = 64;
-      transfer.access_ext_mem = true;
-      for (auto handle : {rx_handle, tx_handle}) {
-        ESP_ERROR_CHECK(gdma_connect(handle, trigger));
-        ESP_ERROR_CHECK(gdma_config_transfer(handle, &transfer));
-      }
+    CopyChannels copy;
+    esp_err_t init() {
+      const esp_err_t error = copy.init();
+      if (error != ESP_OK) return error;
       int group;
-      gdma_get_group_channel_id(rx_handle, &group, &rx);
-      gdma_get_group_channel_id(tx_handle, &group, &tx);
+      gdma_get_group_channel_id(copy.rx, &group, &rx);
+      gdma_get_group_channel_id(copy.tx, &group, &tx);
+      return ESP_OK;
     }
     ELV_AI_M void start(dma_descriptor_t* source, dma_descriptor_t* destination) {
       __asm__ volatile("memw");
@@ -82,6 +116,16 @@ struct TileDma {
   static ELV_AI_M void end(dma_descriptor_t* last) {
     last->dw0.suc_eof = 1;
     last->next = nullptr;
+  }
+
+  // Every other DMA channel goes before the decoder's: with equal priority it starves and, for example, SD reads fail.
+  // Called before each frame, because drivers may start at any time. Channels that already have a priority keep it.
+  ELV_AI_M void yield_to_others() const {
+    for (int i = 0; i < SOC_GDMA_PAIRS_PER_GROUP_MAX; i++) {
+      auto& channel = GDMA.channel[i];
+      if (i != reader.rx && i != writer.rx && !channel.in.pri.rx_pri) channel.in.pri.rx_pri = 3;
+      if (i != reader.tx && i != writer.tx && !channel.out.pri.tx_pri) channel.out.pri.tx_pri = 3;
+    }
   }
 
   Channel reader, writer;

@@ -1,9 +1,5 @@
-# Keep the decoder and color conversion in internal RAM. With the decoder in flash, the 32 KB instruction cache shared by
-# both cores is not enough: playback drops to 21 fps.
+# Drawing the interface must not wait for flash either: the screen asks for lines all the time.
 [mapping:elv1_player]
 archive: libmain.a
 entries:
-    decode (noflash)
     ui (noflash_text)
-    elv_pie (noflash)
-    yuv_rgb565 (noflash)

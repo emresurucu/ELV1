@@ -4,7 +4,7 @@
 // so int8 saturation is exactly the clamp to 0..255. Chroma contributions do not fit in int8
 // (±204); half is added twice, and since both have the same sign the result is unchanged.
 //
-// Constant table YUV_CONST (screen.cpp), each row is 16 copies of one byte:
+// Constant table YUV_CONST (rgb565.cpp), each row is 16 copies of one byte:
 //   chroma:  0: 102 (V->R/2)   16: -25 (U->G/2)   32: -52 (V->G/2)   48: 1 (rounding)   64: 128
 //   luma:   80: 21 (Y * 21/128)   96: 2   112: 0xF8   128: 4   144: 16   160: 0xE0
     .text
