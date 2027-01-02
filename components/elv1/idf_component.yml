@@ -1,4 +1,4 @@
-version: "1.2.0"
+version: "1.3.0"
 description: Video decoder and player for the ESP32-S3. Plays 800x448 film at 24 fps on one core.
 url: https://github.com/emresurucu/ELV1
 license: MIT

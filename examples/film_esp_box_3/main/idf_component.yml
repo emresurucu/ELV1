@@ -1,0 +1,4 @@
+dependencies:
+  espressif/esp-box-3_noglib: "^3"
+  elv1:
+    path: ../../../components/elv1  # in your own project: git: https://github.com/emresurucu/ELV1.git, path: components/elv1

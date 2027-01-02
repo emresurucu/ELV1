@@ -13,9 +13,17 @@
 static const char* const TAG = "elv1";
 static const int INTERNAL = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
 
+#if CONFIG_ELV1_RESERVE_MEMORY
+alignas(64) static uint8_t reserved[sizeof(elv::Work)];
+static elv::Work* allocate_work() { return (elv::Work*)reserved; }
+static void free_work(elv::Work*) {}
+#else
+static elv::Work* allocate_work() { return (elv::Work*)heap_caps_aligned_alloc(64, sizeof(elv::Work), INTERNAL); }
+static void free_work(elv::Work* work) { heap_caps_free(work); }
+#endif
+
 static bool allocate(elv_player& p) {
-  // Large blocks first
-  p.work = (elv::Work*)heap_caps_aligned_alloc(64, sizeof(elv::Work), INTERNAL);
+  p.work = allocate_work();  // first, because it is the largest block
   if (!p.work || !init_rgb565(p)) return false;
   if (p.config.sound) {
     p.sound_state = heap_caps_aligned_alloc(16, elva_size(), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -61,7 +69,7 @@ static esp_err_t start(elv_player& p) {
   } tasks[] = {
     {decoder_task, "elv_decoder", 4096, 10, core},
     {reader_task, "elv_reader", 6144, 5, !core},
-    {sound_task, "elv_sound", 12288, 11, !core},
+    {sound_task, "elv_sound", 11264, 11, !core},
   };
   for (const auto& t : tasks) {
     if (t.task == sound_task && !p.config.sound) continue;
@@ -110,7 +118,7 @@ void elv_close(elv_handle_t film) {
   heap_caps_free(p.sound_state);
   heap_caps_free(p.sound_data);
   heap_caps_free(p.pcm);
-  heap_caps_free(p.work);
+  free_work(p.work);
   heap_caps_free(&p);
 }
 

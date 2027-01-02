@@ -7,4 +7,11 @@ menu "ELV1 video"
         help
             A multiple of 16. Smaller values save internal RAM.
 
+    config ELV1_RESERVE_MEMORY
+        bool "Reserve the decoder's memory at start-up"
+        default n
+        help
+            The decoder needs one block of 91 KB (widest video 320) to 126 KB (800) of internal RAM. Turn this on if
+            elv_open() fails with ESP_ERR_NO_MEM although enough is free, for example after starting Wi-Fi.
+
 endmenu

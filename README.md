@@ -27,6 +27,8 @@ Clip: Tears of Steel, (CC) Blender Foundation.</sub></p>
 <p align="center"><img src="docs/quality.png" width="800" alt="Two film frames, source on the left and ELV1 on the right"><br>
 <sub>Source on the left, ELV1 at 400 kbps on the right. 1.5x crops.</sub></p>
 
+> **This is the `development` branch.** The component and the examples are new since v1.2 and not released yet.
+
 ## What it is
 
 <p align="center"><img src="docs/split.png" width="800" alt="Your computer converts the film once. The ESP32-S3 only decodes and plays it, on one core"></p>
@@ -79,8 +81,23 @@ The encoder plans every scene for the speed of the board. Tell it which memory y
 tools/encode.sh movie.mp4 FILM.ELV 22 quad    # quad PSRAM: fits the film into 640x352
 ```
 
-If a film is too large for the board, the encoder says so and suggests a size. The player itself only supports the Waveshare board;
-on others, use the decoder in your own project.
+If a film is too large for the board, the encoder says so and suggests a size.
+
+The player above only supports the Waveshare board. There are small [examples](examples) for the **M5Stack CoreS3**, the
+**ESP32-S3-BOX-3** and **any board with an ST7789 SPI display**, and one that plays a film over **Wi-Fi**.
+
+### In your own project
+
+The [`elv1` component](components/elv1) plays a film in a few lines:
+
+```c
+elv_config_t config = ELV_CONFIG_DEFAULT();
+config.path = "/sd/FILM.ELV";
+elv_open(&config, &film);
+while (elv_wait_frame(film)) {
+    // elv_rgb565() gives you the rows for your display
+}
+```
 
 ## How fast is it?
 
@@ -128,8 +145,8 @@ The sound is Opus and is decoded in real time, but this board has no audio outpu
 ## Good to know
 
 - Films must be converted first. Files made for v1.1 or older must be converted again.
-- The player supports this one board. The decoder is portable C++ and also runs on a PC.
-- No Wi-Fi streaming yet.
+- The full player supports one board; the [component](components/elv1) works on any ESP32-S3 with PSRAM. The decoder is portable C++ and also runs on a PC.
+- Wi-Fi playback is new and works up to 640x352.
 
 ## Credits
 
@@ -139,6 +156,6 @@ Tried it on another board? [Open an issue](https://github.com/emresurucu/ELV1/is
 
 ## License
 
-[MIT](LICENSE). The audio decoder is trimmed from libopus and keeps its [BSD license](esp32s3_bench/components/elv_audio/src/COPYING_OPUS). The demo clip and images are from *Tears of Steel*, (CC) Blender Foundation | [mango.blender.org](https://mango.blender.org), [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), cropped to 16:9, scaled and re-encoded. Developed with the help of Claude Code.
+[MIT](LICENSE). The audio decoder is trimmed from libopus and keeps its [BSD license](components/elv1/audio/COPYING_OPUS). The demo clip and images are from *Tears of Steel*, (CC) Blender Foundation | [mango.blender.org](https://mango.blender.org), [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), cropped to 16:9, scaled and re-encoded. Developed with the help of Claude Code.
 
 The codec uses techniques that are common in modern video coding. No patent search was done; check this before commercial use.

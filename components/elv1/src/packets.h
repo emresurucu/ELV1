@@ -2,6 +2,7 @@
 #pragma once
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 
 struct Packet {
@@ -19,12 +20,12 @@ class PacketQueue {
   bool init(uint32_t capacity, int max_packets) {
     capacity_ = capacity;
     memory_ = (uint8_t*)heap_caps_malloc(capacity, MALLOC_CAP_SPIRAM);
-    queue_ = xQueueCreate(max_packets, sizeof(Packet));
+    queue_ = xQueueCreateWithCaps(max_packets, sizeof(Packet), MALLOC_CAP_SPIRAM);  // used once per frame
     return memory_ && queue_;
   }
   void free() {
     heap_caps_free(memory_);
-    if (queue_) vQueueDelete(queue_);
+    if (queue_) vQueueDeleteWithCaps(queue_);
   }
   // nullptr if no space. The returned space is queued by commit().
   uint8_t* reserve(uint32_t size) {

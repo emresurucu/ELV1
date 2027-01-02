@@ -1,0 +1,61 @@
+menu "Display (ST7789 on SPI)"
+
+    config LCD_WIDTH
+        int "Width"
+        default 320
+
+    config LCD_HEIGHT
+        int "Height"
+        default 240
+
+    config LCD_CLK
+        int "SCLK pin"
+        default 12
+
+    config LCD_MOSI
+        int "MOSI pin"
+        default 11
+
+    config LCD_CS
+        int "CS pin (-1 = not connected)"
+        default 10
+
+    config LCD_DC
+        int "DC pin"
+        default 9
+
+    config LCD_RST
+        int "Reset pin (-1 = not connected)"
+        default 14
+
+    config LCD_BACKLIGHT
+        int "Backlight pin, on when high (-1 = not connected)"
+        default -1
+
+    config LCD_MHZ
+        int "SPI clock, MHz"
+        default 40
+        help
+            320x176 at 24 fps needs at least 25 MHz.
+
+    config LCD_SWAP_XY
+        bool "Swap rows and columns (landscape)"
+        default y
+
+    config LCD_MIRROR_X
+        bool "Mirror left and right"
+        default y
+
+    config LCD_MIRROR_Y
+        bool "Mirror top and bottom"
+        default n
+
+    config LCD_INVERT
+        bool "Invert colors"
+        default y
+
+    config LCD_BGR
+        bool "Blue before red"
+        default n
+
+endmenu

@@ -1,0 +1,4 @@
+dependencies:
+  espressif/m5stack_core_s3_noglib: "^3"  # 4.0 and 4.1 do not compile without LVGL
+  elv1:
+    path: ../../../components/elv1  # in your own project: git: https://github.com/emresurucu/ELV1.git, path: components/elv1

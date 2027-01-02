@@ -1,0 +1,15 @@
+menu "Film from the network"
+
+    config FILM_WIFI_SSID
+        string "Wi-Fi name"
+
+    config FILM_WIFI_PASSWORD
+        string "Wi-Fi password"
+
+    config FILM_URL
+        string "Address of the film"
+        default "http://192.168.1.10:8000/FILM.ELV"
+
+endmenu
+
+rsource "../../film_spi_display/main/Kconfig.projbuild"
