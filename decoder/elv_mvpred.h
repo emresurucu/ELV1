@@ -11,7 +11,7 @@ namespace elv {
 //   is_b      : B frame
 //   want      : build only up to this candidate (speeds up the decoder); the encoder wants all
 //   width     : of the block, in 8x8s
-ELV_FAST static void merge_list(const MotionInfo* m, int stride, bool is_b, MotionInfo* out,
+static void merge_list(const MotionInfo* m, int stride, bool is_b, MotionInfo* out,
                                 int want = 3, int width = 2) {
   const MotionInfo* neighbors[6] = {
     m + stride - 1,          // bottom left (of the first MB row)
@@ -49,7 +49,7 @@ ELV_FAST static void merge_list(const MotionInfo* m, int stride, bool is_b, Moti
 // Vector prediction: median of the left, top and top right (else top left) neighbors. If not all three
 // use the same list, the first one that does is taken.
 //   m : top left 8x8 block of the MB; (bx, by, bw): part position and width in 8x8 units
-ELV_FAST static void mv_pred(const MotionInfo* m, int stride, int bx, int by, int bw, int list,
+static void mv_pred(const MotionInfo* m, int stride, int bx, int by, int bw, int list,
                              int& pred_x, int& pred_y) {
   const MotionInfo* block = m + by * stride + bx;
   const MotionInfo* above_left = block - stride - 1;

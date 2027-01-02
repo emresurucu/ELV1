@@ -77,7 +77,7 @@ class Muxer {
       }
       const size_t size = frame.payload.size();
       const u8 header[HDR] = {  // fields: Decoder::peek
-        u8(size), u8(size >> 8), u8(size >> 16), u8(frame.type | frame.deblock << 2 | frame.has_block32 << 5), u8(frame.qp),
+        u8(size), u8(size >> 8), u8(size >> 16), u8(frame.type | frame.deblock << 2), u8(frame.qp),
         u8(slot[frame.refs[0]] | slot[frame.refs[1]] << 4), u8(store), u8(disp), u8(disp >> 8), u8(disp >> 16),
       };
       write(header, HDR);

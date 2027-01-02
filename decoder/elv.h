@@ -15,20 +15,11 @@
 
 // ---- Build settings -----------------------------------------------------------------------------
 
-#ifndef ELV_FAST  // ESP32: can be defined as IRAM_ATTR
-#define ELV_FAST
-#endif
-#ifndef ELV_TAB  // ESP32: can be defined as DRAM_ATTR (keeps tables out of flash)
-#define ELV_TAB
-#endif
 #define ELV_AI static inline __attribute__((always_inline))
 // Stages of the decoder and rarely executed paths. If the compiler merges them into their callers, the result
 // is one huge function: its variables no longer fit in registers, its stack frame is out of reach of short
 // loads (3 instructions per spilled variable on Xtensa), and it does not fit in the instruction cache.
-#define ELV_STAGE ELV_FAST static __attribute__((noinline))
-#ifndef ELV_SLOW
-#define ELV_SLOW ELV_STAGE
-#endif
+#define ELV_STAGE static __attribute__((noinline))
 #define ELV_LIKELY(x) __builtin_expect(!!(x), 1)
 #define ELV_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #ifndef ELV_MAXW  // maximum frame width; sets the size of Work, lower it on the board to fit the video
@@ -132,7 +123,7 @@ struct Contexts {
 };
 
 // Probabilities at the start of a group, in 1/256; trained on a few films. [I, P, B][context]
-static ELV_TAB const uint8_t CONTEXT_START[3][sizeof(Contexts) / sizeof(BitModel)] = {
+static const uint8_t CONTEXT_START[3][sizeof(Contexts) / sizeof(BitModel)] = {
 #include "init_contexts.inc"
 };
 

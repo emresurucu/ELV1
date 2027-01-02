@@ -26,7 +26,7 @@ ELV_AI uint32_t interleave(uint32_t even, uint32_t odd) {
 ELV_AI uint32_t avg4(uint32_t a, uint32_t b) { return (a | b) - (((a ^ b) >> 1) & 0x7f7f7f7f); }
 
 // Merge 10-bit lanes biased by +256, clipping to 0..255
-ELV_SLOW uint32_t clip_lanes10(uint32_t even, uint32_t odd) {
+ELV_STAGE uint32_t clip_lanes10(uint32_t even, uint32_t odd) {
   int p0 = clip_u8(int(even & 1023) - 256);
   int p1 = clip_u8(int(odd & 1023) - 256);
   int p2 = clip_u8(int(even >> 16 & 1023) - 256);
@@ -55,7 +55,7 @@ ELV_AI uint32_t halfpel_lanes(uint32_t a, uint32_t b, uint32_t c, uint32_t d, ui
 // Horizontal filter. Quarter: 1, 2, 3 = quarter pixel position.
 // src starts at pixel (x-2) and is aligned; strides are in 32-bit words.
 template <int Quarter>
-ELV_FAST static void filter_horizontal(const PixelWord* src, int src_stride, PixelWord* dst,
+static void filter_horizontal(const PixelWord* src, int src_stride, PixelWord* dst,
                                        int dst_stride, int w, int h) {
   do {
     const PixelWord* in = src;
@@ -93,7 +93,7 @@ ELV_FAST static void filter_horizontal(const PixelWord* src, int src_stride, Pix
 
 // Vertical filter. src starts at row (y-2).
 template <int Quarter>
-ELV_FAST static void filter_vertical(const PixelWord* src, int src_stride, PixelWord* dst,
+static void filter_vertical(const PixelWord* src, int src_stride, PixelWord* dst,
                                      int dst_stride, int w, int h) {
   for (int x = 0; x < w >> 2; x++) {
     const PixelWord* in = src + x;
@@ -184,13 +184,13 @@ ELV_DECLARE_IDCT(16_16)
 #define ELV_REPEAT16(v) {v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v}
 
 // Luma filter coefficients, rounding and sign flipper (0x80)
-static ELV_TAB const int8_t PIE_CONST[5][16] ELV_ALIGN16 = {
+static const int8_t PIE_CONST[5][16] ELV_ALIGN16 = {
   ELV_REPEAT16(1), ELV_REPEAT16(-5), ELV_REPEAT16(20), ELV_REPEAT16(16), ELV_REPEAT16(-128),
 };
 
 // [frac] -> 8-frac, frac, rounding, sign flipper
 #define ELV_CHROMA_COEF(f) {ELV_REPEAT16(8 - f), ELV_REPEAT16(f), ELV_REPEAT16(4), ELV_REPEAT16(-128)}
-static ELV_TAB const int8_t PIE_CHROMA_COEF[8][4][16] ELV_ALIGN16 = {
+static const int8_t PIE_CHROMA_COEF[8][4][16] ELV_ALIGN16 = {
   ELV_CHROMA_COEF(0), ELV_CHROMA_COEF(1), ELV_CHROMA_COEF(2), ELV_CHROMA_COEF(3),
   ELV_CHROMA_COEF(4), ELV_CHROMA_COEF(5), ELV_CHROMA_COEF(6), ELV_CHROMA_COEF(7),
 };
@@ -207,7 +207,7 @@ struct Scratch {
 };
 
 // The part of fetch() for windows that reach outside the frame
-ELV_SLOW void fetch_outside(const uint8_t* ref, int W, int H, int x, int y, int w, int h, uint8_t* out, int stride) {
+ELV_STAGE void fetch_outside(const uint8_t* ref, int W, int H, int x, int y, int w, int h, uint8_t* out, int stride) {
   for (int i = 0; i < h; i++, out += stride) {
     int src_y = y + i;
     src_y = src_y < 0 ? 0 : src_y >= H ? H - 1 : src_y;
@@ -221,7 +221,7 @@ ELV_SLOW void fetch_outside(const uint8_t* ref, int W, int H, int x, int y, int 
 
 // Fetch a w x h window from the reference (PSRAM), word aligned. Pixels outside the frame are
 // copied from the nearest edge pixel. dst_stride is in words.
-ELV_FAST static void fetch(const uint8_t* ref, int W, int H, int x, int y, int w, int h,
+static void fetch(const uint8_t* ref, int W, int H, int x, int y, int w, int h,
                            PixelWord* dst, int dst_stride) {
   // The fast path may read 4 bytes ahead per row; so windows touching the right edge on the
   // last row of the plane take the slow path.
@@ -262,7 +262,7 @@ ELV_FAST static void fetch(const uint8_t* ref, int W, int H, int x, int y, int w
 }
 
 // Predict a luma block. (x, y) block position, (mvx, mvy) 1/4 pixel vector, dst_stride in words.
-ELV_FAST static void mc_luma(const uint8_t* ref, int W, int H, int x, int y, int mvx, int mvy,
+static void mc_luma(const uint8_t* ref, int W, int H, int x, int y, int mvx, int mvy,
                              int w, int h, PixelWord* dst, int dst_stride, Scratch& scratch) {
   const int fx = mvx & 3, fy = mvy & 3;
   x += mvx >> 2;
@@ -292,7 +292,7 @@ ELV_FAST static void mc_luma(const uint8_t* ref, int W, int H, int x, int y, int
 }
 
 // Predict a chroma block. All sizes are chroma pixels; the vector is in 1/8 pixel on this plane.
-ELV_FAST static void mc_chroma(const uint8_t* ref, int W, int H, int x, int y, int mvx, int mvy,
+static void mc_chroma(const uint8_t* ref, int W, int H, int x, int y, int mvx, int mvy,
                                int w, int h, PixelWord* dst, int dst_stride, Scratch& scratch) {
   const int fx = mvx & 7, fy = mvy & 7;
   x += mvx >> 3;
@@ -340,7 +340,7 @@ ELV_FAST static void mc_chroma(const uint8_t* ref, int W, int H, int x, int y, i
 }
 
 // dst = average(dst, src). Strides are in words.
-ELV_FAST static void average_into(const PixelWord* src, int src_stride, PixelWord* dst,
+static void average_into(const PixelWord* src, int src_stride, PixelWord* dst,
                                   int dst_stride, int w, int h) {
   do {
     for (int x = 0; x < w >> 2; x++) dst[x] = avg4(src[x], dst[x]);

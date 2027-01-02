@@ -98,7 +98,7 @@ H.265 is smaller still, but too heavy for this chip at this size.
 2. The **decoder** runs on one core from internal RAM. DMA brings reference pixels in and takes finished rows out.
 3. The **player** converts each frame to RGB on the fly, so it needs no full-screen framebuffer.
 
-Details, and what we tried and dropped, are in the [design notes](docs/DESIGN.md).
+More in the [design notes](docs/DESIGN.md).
 
 ## Questions people ask
 

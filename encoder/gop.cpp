@@ -25,7 +25,7 @@ SegmentEncoder::SegmentEncoder(const vector<PicturePtr>& frames, int W, int H) :
 EncodedFrame SegmentEncoder::encode_frame(const PlannedFrame& frame, int thrift, int qp_drop) {
   FrameEncoder encoder(codec, *source[frame.t]);
   const bool is_key = frame.type == FRAME_I;  // the weight says little about these: only QP is raised
-  encoder.cycle_weight = is_key ? opt.cycle_weight : std::max(opt.cycle_weight, std::min(opt.cycle_weight + thrift, MAX_CYCLE_WEIGHT));
+  encoder.cycle_weight = is_key ? CYCLE_WEIGHT : std::max(CYCLE_WEIGHT, std::min(CYCLE_WEIGHT + thrift, MAX_CYCLE_WEIGHT));
   if (!is_key)
     for (int l = 0; l < 2; l++) encoder.coarse[l] = coarse.get(source, frame.t, frame.ref_frames[l]);
   const int qp = opt.qp + frame.qp_offset + (is_key ? std::min(thrift, MAX_QP_RAISE) : std::max(0, thrift - WEIGHT_STEPS)) - qp_drop;
@@ -60,7 +60,7 @@ void SegmentEncoder::plan_b_hierarchy(int low, int high, int low_slot, int high_
   if (high - low < 2) return;
   const int middle = (low + high) / 2;
   const int type = high - low <= 2 ? FRAME_B_NONREF : FRAME_B;
-  const int qp_offset = type == FRAME_B_NONREF ? opt.qp_offset_b3 : level == 1 ? opt.qp_offset_b1 : opt.qp_offset_b2;
+  const int qp_offset = type == FRAME_B_NONREF ? QP_OFFSET_B3 : level == 1 ? QP_OFFSET_B1 : QP_OFFSET_B2;
   const int slot = find_free_slot(needed);
   plan(middle, type, qp_offset, high - low, low_slot, high_slot, slot);
   needed.push_back(slot);
@@ -193,14 +193,14 @@ vector<EncodedFrame> SegmentEncoder::encode(const vector<char>& key, RateStats& 
     group.clear();
     if (key[t]) {
       const int slot = find_free_slot({});
-      plan(t, FRAME_I, opt.qp_offset_i, 0, 0, 0, slot);
+      plan(t, FRAME_I, QP_OFFSET_I, 0, 0, 0, slot);
       last_anchor = previous_anchor = slot;
       last_thrift = std::min(last_thrift, 2);  // most likely a new scene
       t++;
     } else {
       // The next frames up to an I frame: first a P at the end, then the Bs in between
       int count = 1;
-      while (count < opt.gop && t + count < frame_count && !key[t + count]) count++;
+      while (count < MAX_GOP && t + count < frame_count && !key[t + count]) count++;
       if (count > 8 && !(count == 16 && long_gop_pays(t - 1))) count = 8;
       if (count > 8) {
         // More frames wait in the slots during a long group, which leaves the decoder less room to get ahead.

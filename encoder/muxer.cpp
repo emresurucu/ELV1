@@ -68,7 +68,6 @@ int join_files() {
       EncodedFrame frame;
       frame.type = b[3] & 3;
       frame.deblock = b[3] >> 2 & 7;
-      frame.has_block32 = b[3] >> 5 & 1;
       frame.qp = b[4];
       frame.refs[0] = b[5] & 15;
       frame.refs[1] = b[5] >> 4;

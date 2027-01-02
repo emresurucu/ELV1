@@ -88,6 +88,7 @@ static void restart_pipeline(int film_frame) {
   const size_t bytes = video_w * video_h * 3 / 2;
   if (!still) still = (uint8_t*)heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM);
   if (still && shown_pixels && shown_pixels != still) {
+    esp_cache_msync((void*)shown_pixels, bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);  // DMA wrote it behind the cache
     memcpy(still, shown_pixels, bytes);
     esp_cache_msync(still, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);  // the screen reads it by DMA
   }

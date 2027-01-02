@@ -47,7 +47,6 @@ static inline BlockPosition block_position(int tx, int k) {
 
 struct EncodedFrame {
   int type, deblock, qp;
-  bool has_block32 = false;
   int refs[2], store;  // slots
   int disp;            // display order, from the start of the segment
   vector<u8> payload;  // without header

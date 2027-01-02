@@ -58,11 +58,6 @@ class Source {
       if (!read(scratch, sizeof scratch)) return false;
     return read(scratch, n);
   }
-  void free_buffer() {
-    close();
-    heap_caps_free(buffer_);
-    buffer_ = nullptr;
-  }
   // false unless all n bytes can be read
   bool read(uint8_t* out, size_t n) {
     if (flash_) {

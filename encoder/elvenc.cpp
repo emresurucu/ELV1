@@ -46,10 +46,10 @@ static void print_stats(const Muxer& muxer, const ParallelEncoder& encoder, int 
 }
 
 int main(int argc, char** argv) {
-  parse_options(argc, argv);
+  if (!parse_options(argc, argv)) return 1;
   if (opt.inputs.empty()) {
-    puts("elvenc input.y4m [-q 26] [-min dB] [-j threads] [-audio audio.ela] -o output.elv     encode (/dev/stdin works)\n"
-         "elvenc 1.elv 2.elv ... [-audio audio.ela] -o output.elv                              join without re-encoding");
+    puts("elvenc input.y4m [-q 28] [-min dB] [-n frames] [-j threads] [-audio audio.ela] -o output.elv     encode (/dev/stdin works)\n"
+         "elvenc 1.elv 2.elv ... [-audio audio.ela] -o output.elv                                         join without re-encoding");
     return 1;
   }
   if (is_elv(opt.inputs[0])) return join_files();
@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
   init_tables();
   Y4mReader reader;
   if (!reader.open(opt.inputs[0])) return 1;
-  if (!opt.tick_cycles) opt.tick_cycles = 0.90 * 240e6 / frame_rate.fps();
+  opt.tick_cycles = 0.90 * 240e6 / frame_rate.fps();
   Muxer muxer;
   if (!load_audio(muxer)) return 1;
   if (!muxer.open(opt.output, reader.W, reader.H)) {
@@ -75,8 +75,8 @@ int main(int argc, char** argv) {
   for (int t = 0; t < opt.max_frames; t++) {
     PicturePtr picture = reader.next();
     if (!picture) break;
-    const bool is_key = !previous || since_key + 1 >= opt.key_interval ||
-                        (since_key + 1 >= opt.min_key_interval && is_scene_cut(*previous, *picture));
+    const bool is_key = !previous || since_key + 1 >= KEY_INTERVAL ||
+                        (since_key + 1 >= MIN_KEY_INTERVAL && is_scene_cut(*previous, *picture));
     since_key = is_key ? 0 : since_key + 1;
     if (is_key && (int)frames.size() >= min_segment) {
       encoder.submit(std::move(frames), std::move(key));

@@ -43,7 +43,7 @@ class MemoryDma {
   // Queue copies, then start them together. When writing to PSRAM, dst and n are multiples of 64.
   void IRAM_ATTR add(void* dst, const void* src, uint32_t n) {
     for (uint32_t offset = 0; offset < n; count_++) {
-      const uint32_t part = n - offset < MAX_PART ? n - offset : MAX_PART;
+      const uint32_t part = n - offset < MAX_PART ? n - offset : uint32_t(MAX_PART);
       if (count_ == MAX_DESCRIPTORS) abort();
       set(in_[count_], (uint8_t*)src + offset, part);
       set(out_[count_], (uint8_t*)dst + offset, part);

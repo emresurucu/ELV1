@@ -49,7 +49,7 @@ struct Stats {
   volatile uint32_t late_fills;       // buffers that missed the panel
   volatile uint64_t fill_cycles;
   uint64_t decode_cycles, audio_cycles;
-  uint32_t decode_max, decode_count, audio_count, audio_errors, bad_frames;
+  uint32_t decode_max, decode_count, audio_errors, bad_frames;
   uint64_t video_bytes, sd_bytes, sd_micros;
 };
 extern Stats stats;

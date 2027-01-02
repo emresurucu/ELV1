@@ -106,7 +106,7 @@ struct HalfIdct<16, M> {
 };
 
 // Merge signed 16-bit lanes biased by +256, with clipping
-ELV_SLOW uint32_t clip_lanes16(uint32_t even, uint32_t odd) {
+ELV_STAGE uint32_t clip_lanes16(uint32_t even, uint32_t odd) {
   int p0 = int16_t(even), p2 = int(even - (uint32_t)p0) >> 16;
   int p1 = int16_t(odd), p3 = int(odd - (uint32_t)p1) >> 16;
   return clip_u8(p0 - 256) | clip_u8(p1 - 256) << 8 | clip_u8(p2 - 256) << 16 |
@@ -126,7 +126,7 @@ ELV_AI uint32_t add_residual4(uint32_t pixels, uint32_t even, uint32_t odd) {
 
 // Column pass: processes only the first `columns` columns.
 template <int N, int M>
-ELV_FAST static void idct_columns(const int32_t* coef, int32_t* tmp, int columns) {
+static void idct_columns(const int32_t* coef, int32_t* tmp, int columns) {
   int even[N / 2], odd[N / 2];
   const int32_t* end = coef + columns;
   do {
@@ -142,7 +142,7 @@ ELV_FAST static void idct_columns(const int32_t* coef, int32_t* tmp, int columns
 
 // Row pass: adds the result straight to the pixels.
 template <int N, int M, int Shift>
-ELV_FAST static void idct_rows(const int32_t* tmp, uint8_t* dst, int dst_stride) {
+static void idct_rows(const int32_t* tmp, uint8_t* dst, int dst_stride) {
   int even[N / 2], odd[N / 2], rows = N;
   do {
     HalfIdct<N, M>::run(tmp, 1, even, odd);
@@ -251,7 +251,7 @@ struct IdctTables {
   }
 };
 template <int N, int M>
-static ELV_TAB constexpr IdctTables<N, M> IDCT_TABLES ELV_ALIGN16 = IdctTables<N, M>();
+static constexpr IdctTables<N, M> IDCT_TABLES ELV_ALIGN16 = IdctTables<N, M>();
 
 template <int N, int M>
 ELV_AI void idct_columns_simd(int32_t* coef, int16_t* tmp, int columns, void* scratch) {
@@ -272,7 +272,7 @@ ELV_AI void idct_rows_simd(const int16_t* tmp, uint8_t* dst, int dst_stride) {
 }
 
 template <int N>
-ELV_FAST static void idct_add_simd(int32_t* coef, int max_x, int max_y, uint8_t* dst, int dst_stride) {
+static void idct_add_simd(int32_t* coef, int max_x, int max_y, uint8_t* dst, int dst_stride) {
   const int Mid = N > 8 ? 8 : 4, Full = N;
   int16_t tmp[N * N] ELV_ALIGN16;
   int16_t scratch[16 * 8] ELV_ALIGN16;
@@ -291,7 +291,7 @@ ELV_FAST static void idct_add_simd(int32_t* coef, int max_x, int max_y, uint8_t*
 
 // Very rare blocks that do not fit in SIMD's 16 bits. Does not skip zeros: same result, small code.
 template <int N, int Shift>
-ELV_FAST __attribute__((noinline)) static void idct_add_large(int32_t* coef, uint8_t* dst, int dst_stride) {
+__attribute__((noinline)) static void idct_add_large(int32_t* coef, uint8_t* dst, int dst_stride) {
   int32_t tmp[N * N];
   idct_columns<N, N>(coef, tmp, N);
   idct_rows<N, N, Shift>(tmp, dst, dst_stride);
@@ -301,7 +301,7 @@ ELV_FAST __attribute__((noinline)) static void idct_add_large(int32_t* coef, uin
 // Apply the inverse DCT, add the result to dst and zero the used coefficients.
 // max_x, max_y: largest column and row of nonzero coefficients, magnitude: sum of their absolute values.
 template <int N>
-ELV_FAST static void idct_add(int32_t* coef, int max_x, int max_y, int magnitude, uint8_t* dst,
+static void idct_add(int32_t* coef, int max_x, int max_y, int magnitude, uint8_t* dst,
                               int dst_stride) {
   const int Shift = N == 4 ? 17 : N == 8 ? 18 : 19;
   const int Mid = N > 8 ? 8 : N;  // pruned intermediate size of the 16-point transform

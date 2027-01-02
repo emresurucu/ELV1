@@ -1,10 +1,9 @@
 // Decoder cycle model: the encoder uses it to predict how many cycles a choice will cost on the board.
 //
-// The BOARD coefficients are a linear fit to 858 frames (800x448 and 800x320, q 20 to 28) measured on an ESP32-S3
+// The coefficients are a linear fit to 858 frames (800x448 and 800x320, q 20 to 28) measured on an ESP32-S3
 // (240 MHz, SIMD, PSRAM at 80 MHz, everything on one core, decoder running from internal RAM, no screen or audio);
 // error is within +-10% for 99% of frames. The ratios between the transform and motion kernels come from instruction
 // counts in an Xtensa emulator.
-// SCALAR (-scalar) is for the plain C++ decoder; not calibrated on the board.
 
 #pragma once
 #include "common.h"
@@ -18,19 +17,10 @@ struct CostModel {
   double motion, transform;      // multipliers for the kernel costs below
   double tile, patch;            // each 64-byte tile read from PSRAM; each prediction window planned
 };
-static const CostModel BOARD = {54.8, 1019, 4, 827, 3024, 0.361, 0.917, 36, 355};
-static const CostModel SCALAR = {59.8, 4600, 1600, 1400, 4490, 1, 1, 0, 0};
-
-extern bool SIMD;
-extern CostModel cost_model;  // the model in use: BOARD unless -scalar
+static const CostModel cost_model = {54.8, 1019, 4, 827, 3024, 0.361, 0.917, 36, 355};
 
 // Inverse DCT cost of one transform block. It depends on how far nonzero coefficients are from the corner.
 static inline double cycles_transform(const int16_t* levels, int last, int log2n) {
-  // [4x4, 8x8, 16x16]
-  static const double dc_only[3] = {153, 733, 2057};
-  static const double low_freq[3] = {373, 1380, 5730};
-  static const double full[3] = {560, 2830, 9200};
-
   const uint8_t* scan = log2n == 2 ? SCAN4 : log2n == 3 ? SCAN8 : SCAN16;
   int max_x = 0, max_y = 0;
   const int n = 1 << log2n;
@@ -42,7 +32,7 @@ static inline double cycles_transform(const int16_t* levels, int last, int log2n
   }
   const int extent = max_x > max_y ? max_x : max_y;
 
-  if (SIMD && log2n > 2) {
+  if (log2n > 2) {
     if (extent == 0) return cost_model.transform * (CPI * 250 + (log2n == 4 ? 190 : 120));
     // Kernel cycles in the simulator, [nonzero rows: 2, 4, 8, 16][nonzero columns]
     static const double simd8[3][3] = {{276, 292, 324}, {306, 322, 354}, {366, 382, 414}};
@@ -52,11 +42,7 @@ static inline double cycles_transform(const int16_t* levels, int last, int log2n
     const int column = max_x < 2 ? 0 : max_x < 4 ? 1 : max_x < 8 ? 2 : 3;
     return cost_model.transform * (CPI * 250 + (log2n == 4 ? simd16[row][column] : simd8[row][column]));
   }
-  const int size = log2n - 2;
-  double instructions = extent == 0  ? dc_only[size]
-                        : extent < 2 ? low_freq[size]
-                        : extent < 4 ? low_freq[size] * 1.25
-                                     : full[size];
+  const double instructions = extent == 0 ? 153 : extent < 2 ? 373 : extent < 4 ? 373 * 1.25 : 560;
   return cost_model.transform * CPI * (instructions + 250);
 }
 
@@ -67,22 +53,17 @@ static inline double cycles_motion(int mvx, int mvy, int w, int h) {
   const bool is_8x8 = w == 8 && h == 8;
   const double area = w * h / 256.;  // relative to 16x16
 
-  if (SIMD) {
-    const double rows = h / 16.;
-    double luma = luma_x && luma_y ? 160 + 1380 * rows
-                  : luma_x         ? 120 + 950 * rows
-                  : luma_y         ? 80 + 560 * rows
-                                   : 35 + 90 * rows;
-    double chroma = chroma_x && chroma_y   ? 90 + 500 * rows
-                    : chroma_x || chroma_y ? 70 + 300 * rows
-                                           : 35 + 45 * rows;
-    // 4x4 chroma of 8x8 blocks does not go through SIMD
-    return CPI * 330 + luma +
-           (is_8x8 ? 2 * CPI * 450 * area * (chroma_x || chroma_y ? 2 : 1) : 2 * chroma);
-  }
-  double luma = luma_x && luma_y ? 10200 : luma_x || luma_y ? 4700 : 500;
-  double chroma = chroma_x && chroma_y ? 1250 : chroma_x || chroma_y ? 720 : 260;
-  return CPI * (250 + (luma + 2 * chroma) * area * (is_8x8 ? 1.25 : 1));
+  const double rows = h / 16.;
+  double luma = luma_x && luma_y ? 160 + 1380 * rows
+                : luma_x         ? 120 + 950 * rows
+                : luma_y         ? 80 + 560 * rows
+                                 : 35 + 90 * rows;
+  double chroma = chroma_x && chroma_y   ? 90 + 500 * rows
+                  : chroma_x || chroma_y ? 70 + 300 * rows
+                                         : 35 + 45 * rows;
+  // 4x4 chroma of 8x8 blocks does not go through SIMD
+  return CPI * 330 + luma +
+         (is_8x8 ? 2 * CPI * 450 * area * (chroma_x || chroma_y ? 2 : 1) : 2 * chroma);
 }
 
 // Inter prediction cost of one MB; m = motion of the four 8x8s
@@ -95,7 +76,7 @@ static inline double cycles_prediction(const MotionInfo* m) {
       if (m[i].ref == REF_BI || m[i].ref == l)
         sum += cycles_motion(m[i].mv[l][0], m[i].mv[l][1], size, size);
     if (m[i].ref == REF_BI)  // average of two predictions
-      sum += SIMD ? CPI * 150 + (whole ? 450 : 230) : CPI * (whole ? 700 : 180);
+      sum += CPI * 150 + (whole ? 450 : 230);
   }
   return sum * cost_model.motion;
 }

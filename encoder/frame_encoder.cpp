@@ -154,8 +154,8 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   effort = EFFORT[type];
   qstep = QSTEP[qp];
   step = qstep / 16.f;
-  const float type_scale = type == FRAME_B_NONREF ? opt.lambda_b_nonref : type == FRAME_B ? opt.lambda_b : 1.f;
-  lambda = type_scale * opt.lambda_scale * step * step;
+  const float type_scale = type >= FRAME_B ? LAMBDA_B : 1.f;
+  lambda = type_scale * LAMBDA_SCALE * step * step;
   sqrt_lambda = sqrtf(lambda);
   cycle_lambda = cycle_weight * lambda / 1000;
   build_cycle_cost();
@@ -187,10 +187,9 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   tile_stamp.assign(2 * (W / 16) * (H / 4 + (H / 2 + 3) / 4), 0);
 
   EncodedFrame frame;
-  frame.has_block32 = opt.block32 && type != FRAME_I;
   for (int my = 0; my < codec.mbh; my++)
     for (int mx = 0; mx < codec.mbw; mx++) {
-      if (frame.has_block32 && !(mx & 1) && encode_block32_row(mx, my)) mx++;
+      if (type != FRAME_I && !(mx & 1) && encode_block32_row(mx, my)) mx++;
       else encode_macroblock(mx, my);
     }
   RangeEncoder rc;

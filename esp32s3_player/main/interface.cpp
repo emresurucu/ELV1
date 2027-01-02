@@ -147,6 +147,8 @@ static void draw_stats() {
   const int ram_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
   const int psram_kb = heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024;
 
+  const uint32_t corrupt = now.bad_frames + now.audio_errors;
+
   if (valid) {
     ui_printf(0, 1, UI_TITLE, 40, "ELV  %dx%d  %d fps", video_w, video_h, fps_num / fps_den);
     ui_printf(0, 42, UI_DIM, 37, "%s", use_sd ? "source: SD" : "source: flash");
@@ -155,7 +157,7 @@ static void draw_stats() {
     ui_printf(2, 1, UI_NORMAL, 18, "Speed %.1f fps", fps);
     ui_printf(2, 20, recent ? UI_WARN : UI_GOOD, 38, "Late frames %lu  (last 10 s: %lu)", (unsigned long)now.stalls,
               (unsigned long)recent);
-    ui_printf(2, 60, now.bad_frames ? UI_WARN : UI_DIM, 19, "Corrupt %lu", (unsigned long)now.bad_frames);
+    ui_printf(2, 60, corrupt ? UI_WARN : UI_DIM, 19, "Corrupt %lu", (unsigned long)corrupt);
     ui_printf(3, 1, UI_NORMAL, 36, "Decode %.1f ms, max %.0f (limit %d)", decode_ms, now.decode_max / 240e3,
               frames_to_ms(1));
     ui_printf(3, 40, UI_NORMAL, 18, "Ready %d/11 frames", decoded_frames - number - 1);

@@ -1,11 +1,11 @@
 // WAV (48 kHz, mono, 16 bit) -> .ela: standard 20 ms Opus packets.
 //
-//   elvaenc input.wav output.ela kbps [celt|silk]
+//   elvaenc input.wav output.ela kbps
 //
 // .ela format: 16-byte header, then for each packet a 2-byte length + data (little endian).
 //   0-3 "ELA1" | 4-7 sample rate | 8-11 packet count | 12-13 samples to skip (encoder delay)
 //   14 channels | 15 packet duration, ms
-// The on-board decoder only decodes CELT packets; the silk option is for comparison.
+// The on-board decoder only decodes CELT packets.
 #include "opus.h"
 
 #include <stdio.h>
@@ -15,7 +15,7 @@
 enum { SAMPLE_RATE = 48000, FRAME_SAMPLES = 960, MAX_PACKET = 1275 };
 
 // From opus_private.h: forces the encoder into a single mode
-enum { SET_FORCE_MODE = 11002, FORCE_SILK = 1000, FORCE_CELT = 1002 };
+enum { SET_FORCE_MODE = 11002, FORCE_CELT = 1002 };
 
 static unsigned read_u16(const unsigned char* p) { return p[0] | p[1] << 8; }
 static unsigned read_u32(const unsigned char* p) { return read_u16(p) | p[2] << 16 | (unsigned)p[3] << 24; }
@@ -49,16 +49,14 @@ static int open_wav_data(FILE* f) {
   }
 }
 
-static OpusEncoder* create_encoder(int kbps, int silk) {
+static OpusEncoder* create_encoder(int kbps) {
   int error;
-  OpusEncoder* encoder = opus_encoder_create(
-      SAMPLE_RATE, 1, silk ? OPUS_APPLICATION_VOIP : OPUS_APPLICATION_AUDIO, &error);
+  OpusEncoder* encoder = opus_encoder_create(SAMPLE_RATE, 1, OPUS_APPLICATION_AUDIO, &error);
   opus_encoder_ctl(encoder, OPUS_SET_BITRATE(kbps * 1000));
   opus_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(10));
   opus_encoder_ctl(encoder, OPUS_SET_VBR(1));
   opus_encoder_ctl(encoder, OPUS_SET_DTX(0));
-  opus_encoder_ctl(encoder, SET_FORCE_MODE, silk ? FORCE_SILK : FORCE_CELT);
-  if (silk) opus_encoder_ctl(encoder, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+  opus_encoder_ctl(encoder, SET_FORCE_MODE, FORCE_CELT);
   return encoder;
 }
 
@@ -70,17 +68,16 @@ static int is_supported_packet(const unsigned char* packet) {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    puts("elvaenc input.wav output.ela kbps [celt|silk]");
+    puts("elvaenc input.wav output.ela kbps");
     return 1;
   }
   FILE* in = fopen(argv[1], "rb");
   FILE* out = fopen(argv[2], "wb");
   const int kbps = atoi(argv[3]);
-  const int silk = argc > 4 && !strcmp(argv[4], "silk");
   if (!in || !out) return 1;
   if (!open_wav_data(in)) return 1;
 
-  OpusEncoder* encoder = create_encoder(kbps, silk);
+  OpusEncoder* encoder = create_encoder(kbps);
   int skip = 0;
   opus_encoder_ctl(encoder, OPUS_GET_LOOKAHEAD(&skip));
 
@@ -102,7 +99,7 @@ int main(int argc, char** argv) {
     memset(pcm + samples, 0, (FRAME_SAMPLES - samples) * 2);
     const int size = opus_encode(encoder, pcm, FRAME_SAMPLES, packet, MAX_PACKET);
     if (size < 1) return 1;
-    if (!silk && !is_supported_packet(packet)) {
+    if (!is_supported_packet(packet)) {
       puts("unexpected packet");
       return 1;
     }

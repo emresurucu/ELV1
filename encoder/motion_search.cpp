@@ -191,7 +191,6 @@ void FrameEncoder::each_tile(const MotionInfo& motion, int x, int y, int w, int 
 
 // Cost of bringing a block's reference pixels to internal RAM. The decoder still has those of the block before it.
 double FrameEncoder::cycles_fetch(const MotionInfo& motion, int x, int y, int w, int h) {
-  if (!cost_model.tile) return 0;
   const int row_start = y / 16 * codec.mbw + 1, oldest = std::max(row_start, row_start + x / 16 - 2);
   const MotionInfo* m = motion_at(x / 16, y / 16);
   int tiles = 0;
@@ -216,7 +215,6 @@ double FrameEncoder::cycles_fetch(const MotionInfo* motion, int mx, int my) {
 }
 
 void FrameEncoder::mark_tiles(const MotionInfo* motion, int mx, int my) {
-  if (!cost_model.tile) return;
   const int now = my * codec.mbw + mx + 1;
   for (int i = 0; i < 4; i++)
     each_tile(motion[i], mx * 16 + (i & 1) * 8, my * 16 + (i >> 1) * 8, 8, 8, [&](int& stamp) { stamp = now; });

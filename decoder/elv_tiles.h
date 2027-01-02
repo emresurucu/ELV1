@@ -51,7 +51,7 @@ void elv_pie_uvsplit(void* u, void* v, const void* src, int stride, int h);     
 }
 #endif
 
-ELV_FAST static void tile_luma(uint8_t* dst, const uint8_t* src, int stride, int rows) {
+static void tile_luma(uint8_t* dst, const uint8_t* src, int stride, int rows) {
   for (; rows > 0; rows -= 4, src += 4 * stride, dst += 4 * stride) {
 #ifdef ELV_PIE
     elv_pie_tile_y(dst, src, stride, stride >> 4);
@@ -63,7 +63,7 @@ ELV_FAST static void tile_luma(uint8_t* dst, const uint8_t* src, int stride, int
 }
 
 // stride, rows: of one chroma plane
-ELV_FAST static void tile_chroma(uint8_t* dst, const uint8_t* u, const uint8_t* v, int stride, int rows) {
+static void tile_chroma(uint8_t* dst, const uint8_t* u, const uint8_t* v, int stride, int rows) {
   for (; rows > 0; rows -= 4, u += 4 * stride, v += 4 * stride, dst += 8 * stride) {
 #ifdef ELV_PIE
     elv_pie_tile_uv(dst, u, v, stride, stride >> 3);
@@ -108,13 +108,13 @@ typedef void (*FetchKernel)(void* dst, const void* tiles, const void* memory, in
 typedef void (*HorizontalKernel)(void* dst, const void* src, int h, const void* k);
 typedef void (*OutputKernel)(void* dst, const void* src, int dst_stride, int h, const void* k);
 
-static ELV_TAB const HorizontalKernel LUMA_H[4] = {0, elv_pie_h1, elv_pie_h2, elv_pie_h3};
-static ELV_TAB const OutputKernel LUMA_V[2][4] = {{elv_pie_out16, elv_pie_v1_16, elv_pie_v2_16, elv_pie_v3_16},
+static const HorizontalKernel LUMA_H[4] = {0, elv_pie_h1, elv_pie_h2, elv_pie_h3};
+static const OutputKernel LUMA_V[2][4] = {{elv_pie_out16, elv_pie_v1_16, elv_pie_v2_16, elv_pie_v3_16},
                                                   {elv_pie_out8, elv_pie_v1_8, elv_pie_v2_8, elv_pie_v3_8}};
 
 // Bring a window that reaches outside the frame to the intermediate buffer, and repeat the edge pixels around the part
 // inside. x, w in bytes; step: bytes per pixel. Returns the first row
-ELV_SLOW const PixelWord* fetch_outside_tiles(const Patch& p, const uint8_t* memory, int W, int H, int x, int w, int h, int step,
+ELV_STAGE const PixelWord* fetch_outside_tiles(const Patch& p, const uint8_t* memory, int W, int H, int x, int w, int h, int step,
                                               TileScratch& s) {
   const int x0 = x < 0 ? 0 : x >= W ? W - step : x, x1 = x + w <= 0 ? step : x + w > W ? W : x + w;
   const int y0 = clamp_to(p.y, H), y1 = clamp_to(p.y + h - 1, H) + 1;
@@ -145,7 +145,7 @@ ELV_SLOW const PixelWord* fetch_outside_tiles(const Patch& p, const uint8_t* mem
 }
 
 // Predict `count` luma blocks next to each other, 16 or 8 pixels wide. average: with what dst holds
-ELV_FAST static void tile_mc_luma(const Patch& p, const uint8_t* memory, int W, int H, int fx, int fy, int count, bool narrow,
+static void tile_mc_luma(const Patch& p, const uint8_t* memory, int W, int H, int fx, int fy, int count, bool narrow,
                                   int h, uint8_t* dst, int stride, bool average, TileScratch& s) {
   const uint16_t* tiles = p.tiles;
   const int position = p.position, w = narrow ? 8 : 16;
@@ -185,7 +185,7 @@ ELV_FAST static void tile_mc_luma(const Patch& p, const uint8_t* memory, int W, 
 
 // Predict `count` chroma blocks next to each other, 8 or 4 pixels of U and V wide, from one patch or the average of
 // two (patches: every other one). f[list][0 = x, 1 = y]: 1/8 pixel position
-ELV_FAST static void tile_mc_chroma(const Patch* patches, int lists, const uint8_t* memory, int W, int H, const uint8_t (*f)[2],
+static void tile_mc_chroma(const Patch* patches, int lists, const uint8_t* memory, int W, int H, const uint8_t (*f)[2],
                                     int count, bool narrow, int h, uint8_t* U, uint8_t* V, int stride, TileScratch& s) {
   PixelWord small[2][2 * 4] ELV_ALIGN16;
   uint8_t *u = U, *v = V;
@@ -247,13 +247,13 @@ ELV_AI uint8_t patch_pixel(const Patch& p, const uint8_t* memory, int W, int H, 
 }
 
 // Put a window together, byte by byte
-ELV_SLOW void gather(const Patch& p, const uint8_t* memory, int W, int H, int x, int y, int w, int h, int step,
+ELV_STAGE void gather(const Patch& p, const uint8_t* memory, int W, int H, int x, int y, int w, int h, int step,
                      uint8_t* out, int stride) {
   for (int j = 0; j < h; j++)
     for (int i = 0; i < w; i++) out[j * stride + i] = patch_pixel(p, memory, W, H, x + i, y + j, step);
 }
 
-ELV_FAST static void tile_mc_luma(const Patch& p, const uint8_t* memory, int W, int H, int fx, int fy, int count, bool narrow,
+static void tile_mc_luma(const Patch& p, const uint8_t* memory, int W, int H, int fx, int fy, int count, bool narrow,
                                   int h, uint8_t* dst, int stride, bool average, TileScratch& s) {
   const int w = narrow ? 8 : 16;
   for (int i = 0; i < count; i++, dst += 16) {
@@ -264,7 +264,7 @@ ELV_FAST static void tile_mc_luma(const Patch& p, const uint8_t* memory, int W, 
   }
 }
 
-ELV_FAST static void tile_mc_chroma(const Patch* patches, int lists, const uint8_t* memory, int W, int H, const uint8_t (*f)[2],
+static void tile_mc_chroma(const Patch* patches, int lists, const uint8_t* memory, int W, int H, const uint8_t (*f)[2],
                                     int count, bool narrow, int h, uint8_t* U, uint8_t* V, int stride, TileScratch& s) {
   const int w = narrow ? 4 : 8;
   for (int i = 0; i < count; i++)

@@ -22,24 +22,7 @@
 
 #define ELV_AI_M inline __attribute__((always_inline))  // ELV_AI for member functions
 
-// Profiling hook (test only): ELV_T(k) reports that time from here on is charged to k.
-#ifndef ELV_T
-#define ELV_T(k)
-#endif
-
 namespace elv {
-
-enum ProfileStage {
-  STAGE_OTHER = 0,
-  STAGE_COEFS = 1,
-  STAGE_IDCT = 2,
-  STAGE_MOTION = 3,
-  STAGE_INTRA = 4,
-  STAGE_DEBLOCK = 5,
-  STAGE_OUTPUT = 6,
-  STAGE_HEADERS = 7,
-  STAGE_PLAN = 8,
-};
 
 // Moves tiles between the slots and internal RAM. Without one, the decoder copies them itself.
 struct TilePiece {
@@ -247,7 +230,6 @@ struct FrameInfo {
   int store;  // slot the frame was written to
   int disp;   // display index from the start of the file (24 bit)
   int db;     // deblocking filter strength
-  bool has_block32;  // MBs may be joined to 32x32 blocks
   uint32_t size;  // bytes excluding the header
   bool ok;
 };
@@ -320,12 +302,9 @@ template <int Log2N>
 ELV_STAGE void decode_residual(Work& work, Contexts& c, int cls, int qstep, uint8_t* dst,
                                      int stride) {
   int max_x, max_y, magnitude;
-  ELV_T(STAGE_COEFS);
   read_coefs(work, c, cls, Log2N, Log2N == 2 ? SCAN4 : Log2N == 3 ? SCAN8 : SCAN16, qstep, max_x,
              max_y, magnitude);
-  ELV_T(STAGE_IDCT);
   idct_add<(1 << Log2N)>(work.coef, max_x, max_y, magnitude, dst, stride);
-  ELV_T(STAGE_OTHER);
 }
 
 // `bits`-bit symbol; each node has its own context
@@ -336,7 +315,7 @@ ELV_AI int read_tree(RangeDecoder& rc, BitModel* tree, int bits) {
 }
 
 // Luma intra mode; the modes of the left and top neighbors are the preferred candidates.
-ELV_FAST static int read_intra_mode(RangeDecoder& rc, Contexts& c, int left, int top) {
+static int read_intra_mode(RangeDecoder& rc, Contexts& c, int left, int top) {
   if (top == left) top = left == MODE_DC ? MODE_PLANAR : MODE_DC;
   if (rc.bit(c.mode_predicted[0])) return rc.bit(c.mode_predicted[1]) ? top : left;
   int mode = read_tree(rc, c.mode_tree, 4);
@@ -344,7 +323,7 @@ ELV_FAST static int read_intra_mode(RangeDecoder& rc, Contexts& c, int left, int
 }
 
 // One component of the vector difference (axis: 0 = x, 1 = y); |diff| in [2^e, 2^(e+1))
-ELV_FAST static int read_mvd(RangeDecoder& rc, Contexts& c, int axis) {
+static int read_mvd(RangeDecoder& rc, Contexts& c, int axis) {
   if (!rc.bit(c.mvd_nonzero[axis])) return 0;
   int exponent = 0;
   while (exponent < 12 && rc.bit(c.mvd_exponent[axis][exponent])) exponent++;
@@ -491,7 +470,7 @@ ELV_AI void read_mb_header(FrameState& fs, MotionInfo* m, uint8_t& flags, int mx
 }
 
 // Read the headers of MB row my, and find the runs of MBs that can be predicted in one piece.
-ELV_STAGE void read_row_headers(FrameState& fs, RowInfo& info, int my, bool joined) {
+ELV_STAGE void read_row_headers(FrameState& fs, RowInfo& info, int my) {
   Work& work = fs.work;
   const int mbw = fs.mbw;
   if (fs.type == FRAME_I) {
@@ -499,13 +478,12 @@ ELV_STAGE void read_row_headers(FrameState& fs, RowInfo& info, int my, bool join
     for (int i = 1; i <= mbw * 2; i++) info.mi[1][i].ref = info.mi[2][i].ref = REF_INTRA;
     return;
   }
-  ELV_T(STAGE_HEADERS);
   work.skip_left = work.intra_left = 0;
   MotionInfo* m = &info.mi[1][1];
   int start = 0, length = 0;  // the current run; length 0: none
   for (int mx = 0; mx < mbw;) {
     int count = 1;
-    if (joined && !(mx & 1) && read_block32_row(fs, m, info.flags, mx, my)) count = 2;
+    if (fs.type != FRAME_I && !(mx & 1) && read_block32_row(fs, m, info.flags, mx, my)) count = 2;
     else read_mb_header(fs, m, info.flags[mx], mx);
 
     for (; count; count--, mx++, m += 2) {
@@ -524,7 +502,6 @@ ELV_STAGE void read_row_headers(FrameState& fs, RowInfo& info, int my, bool join
       info.run[start] = ++length;
     }
   }
-  ELV_T(STAGE_OTHER);
 }
 
 // ---- Tile feed ----------------------------------------------------------------------------------
@@ -562,7 +539,7 @@ struct TileFeed {
 
   // Add the tiles of a window to the bank, except those that the last patch already has.
   // plane: list * 2 + chroma; x, w in bytes; H: of the plane
-  ELV_FAST __attribute__((noinline)) void add_patch(TileBank& bank, int plane, const uint8_t* source, int H, int x, int y, int w, int h) {
+  __attribute__((noinline)) void add_patch(TileBank& bank, int plane, const uint8_t* source, int H, int x, int y, int w, int h) {
     const int col = clamp_to(x, W) >> 4, col_end = (clamp_to(x + w - 1, W) >> 4) + 1, cols = col_end - col;
     const int strip = clamp_to(y, H) >> 2, strip_end = strip + tile_strips(y, h, H);
     const uint32_t now = planned + 1;
@@ -643,7 +620,7 @@ struct TileFeed {
   }
 
   // Fill the next bank.
-  ELV_FAST __attribute__((noinline)) void plan() {
+  __attribute__((noinline)) void plan() {
     TileBank& bank = work.banks[planned % BANKS];
     bank.piece_count = bank.tiles = bank.used = bank.patch_count = 0;
     while (next_mb < limit_mb) {
@@ -679,9 +656,7 @@ struct TileFeed {
       else done = launched;
     }
     if (planned - consumed < BANKS - 1 && next_mb < limit_mb) {
-      ELV_T(STAGE_PLAN);
       plan();
-      ELV_T(STAGE_OTHER);
     }
   }
 
@@ -695,11 +670,7 @@ struct TileFeed {
       consumed++;
       cursor = work.banks[consumed % BANKS].patches;
     }
-    if (done <= consumed) {
-      ELV_T(STAGE_OUTPUT);
-      while (done <= consumed) pump();
-      ELV_T(STAGE_OTHER);
-    }
+    while (done <= consumed) pump();
   }
 };
 
@@ -713,7 +684,6 @@ ELV_STAGE void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by,
   const int mode = read_intra_mode(fs.rc, fs.c, mode_left[0], mode_top[0]);
   for (int i = 0; i < n4; i++) mode_left[i] = mode_top[i] = mode;
 
-  ELV_T(STAGE_INTRA);
   uint8_t* dst = mb.y + by * 4 * fs.y_stride + bx * 4;
   // The row above the MB is already filtered, so the unfiltered row saved there is used.
   const uint8_t* above = by ? dst - fs.y_stride : work.top_rows[0] + Work::TOP_START + mb.mx * 16 + bx * 4;
@@ -721,7 +691,6 @@ ELV_STAGE void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by,
   load_edge(work.edge, above, dst, fs.y_stride, n4 * 4, has_top, mb.has_left || bx,
             has_top && has_top_right(bx, by, n4, mb.has_top_right));
   intra_predict(work.edge, mode, n4 * 4, log2n, dst, fs.y_stride);
-  ELV_T(STAGE_OTHER);
 }
 
 // Luma prediction (if intra) and residual. Returns: one "has residual" bit per 8x8.
@@ -775,11 +744,9 @@ ELV_STAGE void decode_chroma(FrameState& fs, Macroblock& mb, bool luma_coded) {
   for (int plane = 0; plane < 2; plane++) {
     uint8_t* dst = plane ? mb.v : mb.u;
     if (mb.intra) {
-      ELV_T(STAGE_INTRA);
       const uint8_t* above = work.top_rows[1 + plane] + Work::TOP_START + mb.mx * 8;
       load_edge(work.edge, above, dst, C, 8, mb.has_top, mb.has_left, mb.has_top_right);
       intra_predict(work.edge, mode, 8, 3, dst, C);
-      ELV_T(STAGE_OTHER);
     }
     const int coded = rc.bit(c.cbf_chroma[plane][coded_before]);
     if (coded) decode_residual<3>(work, c, CLASS_CHROMA, fs.qstep, dst, C);
@@ -818,13 +785,11 @@ ELV_STAGE void decode_row(FrameState& fs, Macroblock mb, const RowInfo& info, Ti
     if (!(flags & MB_INTRA)) {
       if (run || flags & MB_SPLIT) {
         feed.need(mb.my * fs.mbw + mx);
-        ELV_T(STAGE_MOTION);
         if (run) {
           predict_block(fs, mb, feed, mb.mi[0], 0, 0, run * 16, 16);
         } else {
           for_each_part(mb.mi, fs.mi_stride, [&](int x, int y, int w, const MotionInfo& motion) { predict_block(fs, mb, feed, motion, x, y, w, 8); });
         }
-        ELV_T(STAGE_OTHER);
       }
       *(PixelWord*)work.mode_left = *(PixelWord*)&work.mode_top[mx * 4] = splat4(MODE_DC);
       if (flags & MB_SKIP) {
@@ -843,7 +808,7 @@ ELV_STAGE void decode_row(FrameState& fs, Macroblock mb, const RowInfo& info, Ti
 // ---- Decoder ------------------------------------------------------------------------------------
 
 // Aligned word copy. bytes is a multiple of 4.
-ELV_FAST static void copy_words(PixelWord* dst, const PixelWord* src, int bytes) {
+static void copy_words(PixelWord* dst, const PixelWord* src, int bytes) {
 #ifdef ELV_PIE
   if (ELV_LIKELY(!(((intptr_t)dst | (intptr_t)src) & 15))) {  // chroma rows may be only 8-byte aligned
     elv_pie_blk64(dst, src, bytes >> 6);
@@ -887,14 +852,13 @@ struct Decoder {
   }
 
   // Read only the frame header (HDR bytes):
-  //   0-2 size | 3 type (2 bit), filter strength (3 bit), 32x32 blocks (1 bit) | 4 qp | 5 two reference slots (4+4 bit)
+  //   0-2 size | 3 type (2 bit), filter strength (3 bit) | 4 qp | 5 two reference slots (4+4 bit)
   //   6 destination slot | 7-9 display index
   static FrameInfo peek(const uint8_t* data) {
     FrameInfo f;
     f.size = data[0] | data[1] << 8 | data[2] << 16;
     f.type = data[3] & 3;
     f.db = data[3] >> 2 & 7;
-    f.has_block32 = data[3] >> 5 & 1;
     f.qp = data[4] & 63;
     f.store = data[6] & 15;
     f.disp = data[7] | data[8] << 8 | data[9] << 16;
@@ -912,7 +876,7 @@ struct Decoder {
 };
 
 // Send rows of the window to the slot: skipped rows from its top, to frame row first. At most 16, the size of staging.
-ELV_FAST inline void Decoder::write_lines(uint8_t* slot, int first, int skipped, int rows) {
+inline void Decoder::write_lines(uint8_t* slot, int first, int skipped, int rows) {
   Work& work = *w;
   const int W = work.W, H = work.H;
   const uint8_t *Y = (uint8_t*)work.window.Y, *U = (uint8_t*)work.window.U, *V = (uint8_t*)work.window.V;
@@ -926,7 +890,7 @@ ELV_FAST inline void Decoder::write_lines(uint8_t* slot, int first, int skipped,
 }
 
 // Send the finished rows of the window to the slot, carry the rest to the next MB row.
-ELV_FAST inline void Decoder::write_row(uint8_t* slot, int my) {
+inline void Decoder::write_row(uint8_t* slot, int my) {
   Work& work = *w;
   const int W = work.W;
 
@@ -943,7 +907,7 @@ ELV_FAST inline void Decoder::write_row(uint8_t* slot, int my) {
   copy_words((PixelWord*)V, (const PixelWord*)(V + 4 * W), 2 * W);
 }
 
-ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t available) {
+inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t available) {
   FrameInfo f;
   if (available < HDR) {
     f = FrameInfo();
@@ -976,10 +940,9 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
   for (uint8_t& kind : work.block32) kind = BLOCK32_NONE;
   for (int i = 0; i < W / 4; i++) work.mode_top[i] = MODE_DC;
 
-  const bool joined = f.has_block32 && f.type != FRAME_I;
   const bool inter = f.type != FRAME_I;
   TileFeed feed(work, mover, refs, mi_stride);
-  read_row_headers(fs, work.info[0], 0, joined);
+  read_row_headers(fs, work.info[0], 0);
   if (inter) feed.limit_mb = mbw;
 
   uint8_t* const Y = (uint8_t*)work.window.Y + 8 * fs.y_stride;
@@ -992,7 +955,7 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
       copy_words((PixelWord*)next.mi[0], (const PixelWord*)info.mi[2], mi_words * 4);
       // Any MBs of the row above that are not planned yet are intra; their info is about to be overwritten.
       if (inter && feed.next_mb < my * mbw) feed.next_mb = my * mbw;
-      read_row_headers(fs, next, my + 1, joined);
+      read_row_headers(fs, next, my + 1);
       if (inter) feed.limit_mb += mbw;
     }
     fs.uniform = info.uniform;
@@ -1015,11 +978,8 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
       const uint8_t* last = plane == 0 ? Y + 15 * fs.y_stride : (plane == 1 ? U : V) + 7 * fs.c_stride;
       copy_words((PixelWord*)(work.top_rows[plane] + Work::TOP_START), (const PixelWord*)last, plane ? fs.c_stride : fs.y_stride);
     }
-    ELV_T(STAGE_DEBLOCK);
     deblock_row(Y, U, V, W, mbw, has_top, &info.mi[1][1], mi_stride, f.qp, f.db, info.uniform);
-    ELV_T(STAGE_OUTPUT);
     write_row(slot[f.store], my);
-    ELV_T(STAGE_OTHER);
 
     // Only now is it known which blocks of this row have a residual.
     for (int i = 0; i < mi_stride; i++) next.mi[0][i].residual = info.mi[2][i].residual;

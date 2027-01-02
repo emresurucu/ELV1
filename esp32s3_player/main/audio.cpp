@@ -48,7 +48,6 @@ void audio_task(void*) {
       uint32_t cycles = esp_cpu_get_cycle_count();
       if (elva_decode(state, data, size, pcm) != ELVA_SAMPLES) stats.audio_errors++;
       stats.audio_cycles += esp_cpu_get_cycle_count() - cycles;
-      stats.audio_count++;
       const int skipped = skip < ELVA_SAMPLES ? skip : ELVA_SAMPLES;
       skip -= skipped;
       write_audio(pcm + skipped, ELVA_SAMPLES - skipped);
