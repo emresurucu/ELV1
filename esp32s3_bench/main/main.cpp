@@ -18,6 +18,8 @@
 #include "elv_dec.h"
 #include "elv_dma.h"
 
+elv::FrameInfo decode_frame(elv::Decoder& decoder, const uint8_t* data, size_t size);  // the player's decode.cpp
+
 static const int64_t CPU_HZ = 240000000;
 static const int FPS = 24;
 static const int PREROLL_FRAMES = 6;  // display starts this many frames behind decoding
@@ -45,6 +47,21 @@ static MappedFile map_partition(const char* name) {
   file.data = (const uint8_t*)data;
   file.size = partition->size;
   return file;
+}
+
+// ---- PSRAM speed --------------------------------------------------------------------------------
+
+// Reads 1 MB, one cache line after the other. This is the number for the encoder's -mem.
+static void measure_memory() {
+  const int bytes = 1 << 20;
+  uint8_t* buffer = (uint8_t*)heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM);
+  if (!buffer) return;
+  esp_cache_msync(buffer, bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+  uint32_t cycles = esp_cpu_get_cycle_count();
+  for (int i = 0; i < bytes; i += 64) (void)*(volatile uint32_t*)(buffer + i);
+  cycles = esp_cpu_get_cycle_count() - cycles;
+  printf("PSRAM %.0f MB/s (encoder option -mem)\n", double(bytes) * (CPU_HZ / 1000000) / cycles);
+  heap_caps_free(buffer);
 }
 
 // ---- Video benchmark ----------------------------------------------------------------------------
@@ -80,7 +97,7 @@ static uint32_t measure_video(const char* label) {
   for (int i = 0; i < frame_count; i++) {
     data = elv::skip_group_header(data, video_file.size - (data - file));
     uint32_t cycles = esp_cpu_get_cycle_count();
-    auto info = decoder.decode(data, video_file.size - (data - file));
+    auto info = decode_frame(decoder, data, video_file.size - (data - file));
     cycles = esp_cpu_get_cycle_count() - cycles;
     if (!info.ok) {
       printf("corrupt frame %d\n", i);
@@ -200,6 +217,7 @@ static bool allocate_video() {
 }
 
 static void bench_task_main(void*) {
+  measure_memory();
   video_file = map_partition("video");
   audio_file = map_partition("audio");
   const bool has_video = video_file.has_magic("ELV5"), has_audio = audio_file.has_magic("ELA1");

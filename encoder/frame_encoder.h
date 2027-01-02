@@ -70,6 +70,7 @@ struct CodecState {
   Contexts contexts[3];
   std::array<PicturePtr, NREF> slots;
   int deblock_strength[4] = {2, 2, 2, 2};  // last choice, by frame type
+  DecoderWork last_work[4];                // of the last frame, by type
 };
 
 // sads and satds of the vectors tried for one MB, per 8x8. The 16x16, 16x8, 8x16 and 8x8 searches
@@ -127,6 +128,7 @@ struct FrameEncoder {
   float lambda;             // price of a bit in SSE terms
   float sqrt_lambda;        // price of a bit in SAD/SATD terms
   double cycle_lambda = 0;  // price of a cycle in SSE terms
+  double tile_cycles = 0;   // what reading one more tile adds to the frame's time on this board, in such cycles
   Contexts* c;
   // The headers of an MB row go into the bitstream before the residual of the row above it, so that the decoder
   // knows early which pixels of the reference frames it will need.
@@ -154,7 +156,7 @@ struct FrameEncoder {
   vector<char> is_chosen;            // ...if there is one
   vector<MbChoice> block32_lower;    // the same for the lower MBs of 32x32 blocks
   vector<int> tile_stamp;            // per tile of the reference frames: the last MB that used it, from 1
-  double cycles = 0;
+  DecoderWork work;
   float inter_estimate = 0;          // preliminary SATD-scale cost of the MB's best inter candidate
 
   FrameEncoder(CodecState& state, const Picture& src)
@@ -252,8 +254,9 @@ struct FrameEncoder {
   // motion_search.cpp
   template <class F>
   void each_tile(const MotionInfo& motion, int x, int y, int w, int h, F visit);
-  double cycles_fetch(const MotionInfo& motion, int x, int y, int w, int h);
-  double cycles_fetch(const MotionInfo* motion, int mx, int my);
+  DecoderWork fetch(const MotionInfo& motion, int x, int y, int w, int h);
+  DecoderWork fetch(const MotionInfo* motion, int mx, int my);
+  double cycles_fetch(const DecoderWork& work) const { return work.cycles + work.tiles * tile_cycles; }
   void mark_tiles(const MotionInfo* motion, int mx, int my);
   void predict_luma(const MotionInfo* m, int mx, int my, u8* out);
   void predict_chroma(const MotionInfo* m, int mx, int my, u8* U, u8* V);

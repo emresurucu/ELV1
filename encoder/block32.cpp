@@ -41,7 +41,7 @@ FrameEncoder::Block32Candidate FrameEncoder::rate_block32(bool merge, int merge_
   BitEstimator e;
   write_block32(e, BLOCK32_CODED, merge, merge_index, motion, mx, my);
   candidate.cost = total + sqrt_lambda * e.bits +
-                   float(cycle_lambda / lambda * sqrt_lambda * (4 * cycles_prediction(all) + 2 * cycles_fetch(motion, mx * 16, my * 16, 32, 16)));
+                   float(cycle_lambda / lambda * sqrt_lambda * (4 * cycles_prediction(all) + 2 * cycles_fetch(fetch(motion, mx * 16, my * 16, 32, 16))));
   return candidate;
 }
 
@@ -73,7 +73,7 @@ void FrameEncoder::code_block32(Block32Choice& best, const Block32Candidate& can
   BitEstimator coded_header, skip_header;
   write_block32(coded_header, BLOCK32_CODED, block.merge, block.merge_index, block.motion, mx, my);
   const float cycle_cost = cycle_lambda * (4 * cycles_prediction(block.mb[0].motion) +
-                                           2 * cycles_fetch(block.motion, mx * 16, my * 16, 32, 16));
+                                           2 * cycles_fetch(fetch(block.motion, mx * 16, my * 16, 32, 16)));
   float coded_cost = cycle_cost + lambda * coded_header.bits, skip_cost = INFINITE_COST;
   if (block.merge) {
     write_block32(skip_header, BLOCK32_SKIP, true, block.merge_index, block.motion, mx, my);
@@ -219,10 +219,10 @@ bool FrameEncoder::encode_block32_row(int mx, int my) {
     is_chosen[x] = false;
     if (kind == BLOCK32_CODED) row_bits[my].header.bit(block32_residual_model(x, my), !mb.skip);
     if (!mb.skip) write_residual(mb, x, my);
-    cycles += cycles_fetch(mb.motion, x, my);
+    work += fetch(mb.motion, x, my);
     mark_tiles(mb.motion, x, my);
     store_macroblock(mb, x, my);
-    cycles += cycles_macroblock(mb);
+    work.cycles += cycles_macroblock(mb);
   }
   return true;
 }

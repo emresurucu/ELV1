@@ -1,0 +1,6 @@
+# The decoder runs from internal RAM, as in the player.
+[mapping:elv1_bench]
+archive: libmain.a
+entries:
+    decode (noflash)
+    elv_pie (noflash)

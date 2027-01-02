@@ -74,6 +74,17 @@ idf.py build flash monitor
 
 </details>
 
+### Another ESP32-S3 board?
+
+The encoder plans every scene for the speed of the board. Tell it which memory yours has, and it makes the heavy frames lighter:
+
+```sh
+tools/encode.sh movie.mp4 FILM.ELV 22 quad    # quad PSRAM: fits the film into 640x352
+```
+
+If a film is too large for the board, the encoder says so and suggests a size. The player itself only supports the Waveshare board;
+on others, use the decoder in your own project.
+
 ## How fast is it?
 
 <p align="center"><img src="docs/speed.png" width="800" alt="Frames per second at 800x448. v1.2: 42.5 on one core. v1.1: 35.4 on two cores, 28.7 on one. v1.0: 31.4 on two cores, 25.6 on one"></p>

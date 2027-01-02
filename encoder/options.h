@@ -10,7 +10,9 @@ struct Options {
   int threads = 0;               // -j      0 = number of CPU cores
   int qp = 28;                   // -q      lower = better quality
   double min_psnr = 0;           // -min    lowest per-frame PSNR (Y)
-  double tick_cycles = 0;        // decoder cycles per frame: 90% of one core (240 MHz); set from the frame rate
+  double memory = 91;             // -mem    PSRAM speed of the board, MB/s (octal)
+  double cpu = 90;               // -cpu    % of one core the decoder may use
+  double tick_cycles = 0;        // decoder cycles per frame; set from cpu and the frame rate
 };
 extern Options opt;
 

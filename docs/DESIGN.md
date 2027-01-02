@@ -93,3 +93,10 @@ On the board (the expected picture hash for the sample is `fb01c664`):
 sample correctly, but needs 18.5 Mcycles per frame in this benchmark, about 13 fps
 ([#5](https://github.com/emresurucu/ELV1/issues/5), measured with v1.0.0). An octal board with its PSRAM clock lowered to the same 40 MB/s peak
 got 12.0 fps with v1.0.0 on two cores, and 17.8 fps with this version on one. Use a smaller picture on such boards.
+
+**Encoding for another board.** Two encoder options describe it: `-mem`, the PSRAM speed (`octal`, `quad` or the MB/s that the
+benchmark prints), and `-cpu`, the share of one core the decoder may use (default 90 %). The rest is the reserve for errors of the
+model. The cycle model was fitted with fast memory; on slower memory a frame takes `(cycles³ + (a · bytes moved)³)^⅓`, because
+DMA moves pixels while the core computes. The same formula says what an extra tile or an extra cycle costs in each frame, so on a
+slow board the encoder saves mostly memory traffic, and on a fast one mostly computing. Every frame is written once and read
+about once whatever the encoder does; where that alone takes most of the time, it refuses and suggests a smaller picture.

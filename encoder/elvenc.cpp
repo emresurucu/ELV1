@@ -48,7 +48,7 @@ static void print_stats(const Muxer& muxer, const ParallelEncoder& encoder, int 
 int main(int argc, char** argv) {
   if (!parse_options(argc, argv)) return 1;
   if (opt.inputs.empty()) {
-    puts("elvenc input.y4m [-q 28] [-min dB] [-n frames] [-j threads] [-audio audio.ela] -o output.elv     encode (/dev/stdin works)\n"
+    puts("elvenc input.y4m [-q 28] [-mem octal|quad|MB/s] [-cpu %] [-min dB] [-n frames] [-j threads] [-audio audio.ela] -o output.elv     encode (/dev/stdin works)\n"
          "elvenc 1.elv 2.elv ... [-audio audio.ela] -o output.elv                                         join without re-encoding");
     return 1;
   }
@@ -57,7 +57,15 @@ int main(int argc, char** argv) {
   init_tables();
   Y4mReader reader;
   if (!reader.open(opt.inputs[0])) return 1;
-  opt.tick_cycles = 0.90 * 240e6 / frame_rate.fps();
+  opt.tick_cycles = opt.cpu / 100 * 240e6 / frame_rate.fps();
+  // Film needs room above the least time of a frame: with less than this, all of it would be ruined and still be late.
+  const double load = least_time(reader.W, reader.H) / opt.tick_cycles;
+  if (load > 0.85) {
+    const double scale = sqrt(0.7 / load);
+    printf("%dx%d at %.3g fps is too much for this board (-mem, -cpu). Scale the film to about %dx%d, or lower its frame rate.\n",
+           reader.W, reader.H, frame_rate.fps(), int(reader.W * scale) / 16 * 16, int(reader.H * scale) / 16 * 16);
+    return 1;
+  }
   Muxer muxer;
   if (!load_audio(muxer)) return 1;
   if (!muxer.open(opt.output, reader.W, reader.H)) {
@@ -99,4 +107,7 @@ int main(int argc, char** argv) {
   }
   check_audio_length(muxer);
   print_stats(muxer, encoder, reader.W, reader.H);
+  if (muxer.late_frames)
+    printf("warning: about %d frames will be late on this board. Use a smaller picture, a higher -q or a lower frame rate.\n",
+           muxer.late_frames);
 }

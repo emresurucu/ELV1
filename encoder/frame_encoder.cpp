@@ -99,11 +99,11 @@ void FrameEncoder::encode_macroblock(int mx, int my) {
   write_header(row_bits[my].header, best, mx, my, motion_at(mx, my));
   if (!best.skip) write_residual(best, mx, my);
   if (!best.intra) {
-    cycles += cycles_fetch(best.motion, mx, my);
+    work += fetch(best.motion, mx, my);
     mark_tiles(best.motion, mx, my);
   }
   store_macroblock(best, mx, my);
-  cycles += cycles_macroblock(best);
+  work.cycles += cycles_macroblock(best);
 }
 
 // Choose filter strength (0..7) by trial: the one minimizing true SSE wins.
@@ -158,6 +158,13 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   lambda = type_scale * LAMBDA_SCALE * step * step;
   sqrt_lambda = sqrtf(lambda);
   cycle_lambda = cycle_weight * lambda / 1000;
+  if (board.slowness > 0) {  // what matters more depends on the frame: take the last one of this type
+    const DecoderWork& last = codec.last_work[type];
+    const double bytes = last.tiles * 64 + W * H * 1.5, time = board.time(last.cycles, bytes);
+    const double cycle_share = std::max(0.05, pow(last.cycles / time, 2));
+    cycle_lambda *= cycle_share;
+    tile_cycles = 64 * board.slowness * pow(bytes / time, 2) / cycle_share;
+  }
   build_cycle_cost();
   if (type == FRAME_I)
     for (int i = 0; i < 3; i++) reset(codec.contexts[i], i);
@@ -208,7 +215,7 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   }
   codec.slots[store] = final_picture;
 
-  cycles += cycles_frame(rc.out.size(), type, deblock, codec.mbw * codec.mbh);
+  work.cycles += cycles_frame(rc.out.size(), type, deblock, codec.mbw * codec.mbh);
   frame.type = type;
   frame.deblock = deblock;
   frame.qp = qp;
@@ -216,7 +223,8 @@ EncodedFrame FrameEncoder::encode(int frame_type, int qp, int ref0, int ref1, in
   frame.refs[1] = ref1;
   frame.store = store;
   frame.disp = disp;
-  frame.cycles = cycles;
+  codec.last_work[type] = work;
+  frame.cycles = board.time(work.cycles, work.tiles * 64 + W * H * 1.5);
   frame.payload = std::move(rc.out);
   return frame;
 }

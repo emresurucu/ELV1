@@ -190,7 +190,7 @@ void FrameEncoder::each_tile(const MotionInfo& motion, int x, int y, int w, int 
 }
 
 // Cost of bringing a block's reference pixels to internal RAM. The decoder still has those of the block before it.
-double FrameEncoder::cycles_fetch(const MotionInfo& motion, int x, int y, int w, int h) {
+DecoderWork FrameEncoder::fetch(const MotionInfo& motion, int x, int y, int w, int h) {
   const int row_start = y / 16 * codec.mbw + 1, oldest = std::max(row_start, row_start + x / 16 - 2);
   const MotionInfo* m = motion_at(x / 16, y / 16);
   int tiles = 0;
@@ -198,18 +198,19 @@ double FrameEncoder::cycles_fetch(const MotionInfo& motion, int x, int y, int w,
   // A block with the motion of the MB on the left is predicted together with it.
   const bool joined = h == 16 && x && same_motion(m[-1], motion) && same_motion(m[-2], motion) &&
                       same_motion(m[mi_stride - 1], motion) && same_motion(m[mi_stride - 2], motion);
-  return tiles * cost_model.tile + (joined ? 0 : 2 * (last_list(motion) - first_list(motion) + 1) * cost_model.patch);
+  return {tiles * cost_model.tile + (joined ? 0 : 2 * (last_list(motion) - first_list(motion) + 1) * cost_model.patch),
+          double(tiles)};
 }
 
-double FrameEncoder::cycles_fetch(const MotionInfo* motion, int mx, int my) {
+DecoderWork FrameEncoder::fetch(const MotionInfo* motion, int mx, int my) {
   const int x = mx * 16, y = my * 16;
   if (same_motion(motion[0], motion[1]) && same_motion(motion[0], motion[2]) && same_motion(motion[0], motion[3]))
-    return cycles_fetch(motion[0], x, y, 16, 16);
-  double sum = 0;
+    return fetch(motion[0], x, y, 16, 16);
+  DecoderWork sum;
   for (int by = 0; by < 2; by++) {
     const MotionInfo* row = motion + by * 2;
-    if (same_motion(row[0], row[1])) sum += cycles_fetch(row[0], x, y + by * 8, 16, 8);
-    else for (int bx = 0; bx < 2; bx++) sum += cycles_fetch(row[bx], x + bx * 8, y + by * 8, 8, 8);
+    if (same_motion(row[0], row[1])) sum += fetch(row[0], x, y + by * 8, 16, 8);
+    else for (int bx = 0; bx < 2; bx++) sum += fetch(row[bx], x + bx * 8, y + by * 8, 8, 8);
   }
   return sum;
 }
@@ -223,7 +224,7 @@ void FrameEncoder::mark_tiles(const MotionInfo* motion, int mx, int my) {
 void FrameEncoder::add_candidate(InterCandidate& candidate, int mx, int my, MotionInfo* m) {
   predict_luma(candidate.motion, mx, my, candidate.luma);
   candidate.bits = header_bits(candidate, mx, my, m);
-  candidate.cycles = cycles_prediction(candidate.motion) + cycles_fetch(candidate.motion, mx, my);
+  candidate.cycles = cycles_prediction(candidate.motion) + cycles_fetch(fetch(candidate.motion, mx, my));
   candidate.satd = satd(source_at(0, mx, my), W, candidate.luma, 16, 16, 16);
   candidate.cost = candidate.satd + sqrt_lambda * candidate.bits + float(cycle_lambda / lambda * sqrt_lambda * candidate.cycles);
   candidate_count++;

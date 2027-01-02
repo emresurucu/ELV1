@@ -16,7 +16,9 @@ SegmentEncoder::SegmentEncoder(const vector<PicturePtr>& frames, int W, int H) :
   codec.mbw = W / 16;
   codec.mbh = H / 16;
   slot_display.fill(-1000);
-  fixed_cycles = cycles_frame(0, FRAME_P, 0, codec.mbw * codec.mbh);
+  fixed_cycles = least_time(W, H);
+  const double scale = double(W) * H / (800 * 448);
+  for (auto& work : codec.last_work) work = {5.5e6 * scale, 11000 * scale};
   // Before anything is known: typical film. The first frame of each kind replaces these.
   static const double typical[KINDS] = {7.5e6, 2.5e6, 3e6, 4e6, 5e6};
   for (int i = 0; i < KINDS; i++) complexity[i] = typical[i] * W * H / (800 * 448);

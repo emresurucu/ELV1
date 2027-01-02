@@ -19,6 +19,34 @@ struct CostModel {
 };
 static const CostModel cost_model = {54.8, 1019, 4, 827, 3024, 0.361, 0.917, 36, 355};
 
+// What the decoder does for a block or a frame
+struct DecoderWork {
+  double cycles = 0;  // with fast memory
+  double tiles = 0;   // of 64 bytes, read from PSRAM
+  DecoderWork& operator+=(const DecoderWork& o) {
+    cycles += o.cycles;
+    tiles += o.tiles;
+    return *this;
+  }
+};
+
+static const double OCTAL_MEMORY = 91, QUAD_MEMORY = 27;  // MB/s at 80 MHz, as the benchmark prints it
+
+// Other boards: DMA moves pixels while the core computes, so a frame takes about as long as the slower of the two;
+// with both about equal, each waits for the other at times: time^3 = cycles^3 + (slowness * bytes)^3.
+// Fits 1000 frames measured with the PSRAM at 1/2 and 1/4 speed within -4% .. +12%.
+struct Board {
+  double slowness = 0;  // cube of the cycles per byte, beyond those already in the coefficients above
+
+  // memory: PSRAM speed in MB/s as the benchmark prints it
+  void set_memory(double memory) { slowness = std::max(0., pow(240 / memory, 3) - pow(240 / OCTAL_MEMORY, 3)); }
+
+  double time(double cycles, double bytes) const {
+    return slowness > 0 ? cbrt(cycles * cycles * cycles + slowness * bytes * bytes * bytes) : cycles;
+  }
+};
+extern Board board;
+
 // Inverse DCT cost of one transform block. It depends on how far nonzero coefficients are from the corner.
 static inline double cycles_transform(const int16_t* levels, int last, int log2n) {
   const uint8_t* scan = log2n == 2 ? SCAN4 : log2n == 3 ? SCAN8 : SCAN16;
@@ -95,8 +123,14 @@ static inline double cycles_macroblock(const MbChoice& mb) {
   return sum;
 }
 
-// Frame cost independent of MB contents
+// Frame cost independent of MB contents, memory aside
 static inline double cycles_frame(size_t bytes, int type, int deblock, int mb_count) {
   return bytes * 8 * cost_model.bit +
          mb_count * (cost_model.mb + (type == FRAME_I ? 0 : cost_model.mb_ref) + (deblock ? cost_model.mb_deblock : 0));
+}
+
+// The part of a frame's time that no decision can change: it is written once, and about one frame is read even if
+// nothing moves.
+static inline double least_time(int W, int H) {
+  return board.time(cycles_frame(0, FRAME_P, 0, W * H / 256), 1.9 * 1.5 * W * H);
 }
