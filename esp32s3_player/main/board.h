@@ -8,6 +8,8 @@ void init_expander();
 void set_outputs(uint8_t exio);
 
 bool mount_sd();
+// After a read error. ESP-IDF 5.5 leaves the card in the middle of a multi-block read, where it refuses other commands.
+void stop_sd_read();
 
 void init_touch();
 // false if no new sample; else pressed and (if pressed) x, y are updated.

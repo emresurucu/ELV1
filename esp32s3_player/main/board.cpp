@@ -9,6 +9,7 @@
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sd_protocol_defs.h"
 #include "sdmmc_cmd.h"
 
 static const gpio_num_t TOUCH_INT = GPIO_NUM_4;
@@ -49,6 +50,8 @@ void init_expander() {
   vTaskDelay(pdMS_TO_TICKS(100));
 }
 
+static sdmmc_card_t* card;
+
 bool mount_sd() {
   spi_bus_config_t bus = {};
   bus.mosi_io_num = 11;
@@ -69,7 +72,6 @@ bool mount_sd() {
   mount.format_if_mount_failed = false;  // never touch the data on the card
   mount.max_files = 4;
   mount.allocation_unit_size = 0;
-  sdmmc_card_t* card;
   const esp_err_t error = esp_vfs_fat_sdspi_mount("/sd", &host, &device, &mount, &card);
   if (error != ESP_OK) {
     printf("SD card mount failed: %s\n", esp_err_to_name(error));
@@ -78,6 +80,13 @@ bool mount_sd() {
   printf("SD: %s, %llu MB, %d kHz\n", card->cid.name,
          (unsigned long long)card->csd.capacity * card->csd.sector_size >> 20, card->real_freq_khz);
   return true;
+}
+
+void stop_sd_read() {
+  sdmmc_command_t stop = {};
+  stop.opcode = MMC_STOP_TRANSMISSION;
+  stop.flags = SCF_CMD_AC | SCF_RSP_R1B;
+  card->host.do_transaction(card->host.slot, &stop);
 }
 
 static i2c_master_dev_handle_t touch;

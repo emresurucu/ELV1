@@ -27,9 +27,6 @@ Clip: Tears of Steel, (CC) Blender Foundation.</sub></p>
 <p align="center"><img src="docs/quality.png" width="800" alt="Two film frames, source on the left and ELV1 on the right"><br>
 <sub>Source on the left, ELV1 at 400 kbps on the right. 1.5x crops.</sub></p>
 
-> **This is the `development` branch (v1.2, not released yet).** The release downloads are still v1.1 and play v1.1 files only.
-> To try v1.2, clone with `-b development`, convert your film again and build the player from source.
-
 ## What it is
 
 <p align="center"><img src="docs/split.png" width="800" alt="Your computer converts the film once. The ESP32-S3 only decodes and plays it, on one core"></p>

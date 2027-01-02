@@ -48,7 +48,8 @@ waiting for it. So the processor never touches a frame.
 - **The headers of a row are read one row early.** The decoder then knows which reference tiles the coming blocks need, and
   DMA brings them to internal RAM while the previous row is being decoded.
 - **Finished rows go back by DMA too.**
-- **The screen goes first.** Its DMA channels have a higher priority than the decoder's, so a busy scene cannot disturb it.
+- **The screen and the SD card go first.** Their DMA channels have a higher priority than the decoder's, so a busy scene cannot
+  disturb them. Every other driver that uses DMA needs the same: at equal priority, SD reads fail with CRC errors.
 
 **Traps:** `ee.vldbc.8` does not advance its address register. SIMD stores silently ignore the low address bits.
 A memory-to-memory DMA channel with a higher priority than the panel's own channel starves the panel. The panel does not

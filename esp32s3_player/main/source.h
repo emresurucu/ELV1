@@ -10,7 +10,10 @@
 #include "esp_heap_caps.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
+#include "board.h"
 #include "player.h"
 
 // Sequentially reads a file on SD or a partition in flash.
@@ -19,6 +22,7 @@ class Source {
   explicit Source(size_t buffer_bytes) : capacity_(buffer_bytes) {}
   bool open_file(const char* path) {
     close();
+    path_ = path;
     fd_ = ::open(path, O_RDONLY);
     return fd_ >= 0;
   }
@@ -42,7 +46,7 @@ class Source {
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
     flash_ = nullptr;
-    pos_ = filled_ = 0;
+    offset_ = pos_ = filled_ = 0;
   }
   bool seek(uint32_t offset) {
     if (flash_) {
@@ -50,7 +54,8 @@ class Source {
       return flash_ < flash_end_;
     }
     pos_ = filled_ = 0;
-    return lseek(fd_, offset, SEEK_SET) >= 0;
+    offset_ = offset;
+    return true;
   }
   bool skip(size_t n) {
     uint8_t scratch[64];
@@ -68,14 +73,8 @@ class Source {
     }
     while (n) {
       if (pos_ == filled_) {
-        // The SD driver needs DMA-capable internal RAM; reading directly into PSRAM is very slow.
-        if (!buffer_)
-          buffer_ = (uint8_t*)heap_caps_malloc(capacity_, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        const int64_t start = esp_timer_get_time();
-        const int got = buffer_ && fd_ >= 0 ? ::read(fd_, buffer_, capacity_) : -1;
+        const int got = fill();
         if (got <= 0) return false;
-        stats.sd_micros += esp_timer_get_time() - start;
-        stats.sd_bytes += got;
         filled_ = got;
         pos_ = 0;
       }
@@ -89,10 +88,37 @@ class Source {
   }
 
  private:
+  // Read the next part of the file into buffer_; returns its size.
+  // FatFs refuses a file for good after one failed read, so open it again and continue at the same place.
+  int fill() {
+    // The SD driver needs DMA-capable internal RAM; reading directly into PSRAM is very slow.
+    if (!buffer_) buffer_ = (uint8_t*)heap_caps_malloc(capacity_, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!buffer_) return -1;
+    for (int attempt = 0; attempt < 5; attempt++) {
+      if (attempt) {
+        if (fd_ >= 0) ::close(fd_);
+        stop_sd_read();
+        vTaskDelay(pdMS_TO_TICKS(20));
+        fd_ = ::open(path_, O_RDONLY);
+      }
+      const int64_t start = esp_timer_get_time();
+      if (fd_ < 0 || lseek(fd_, offset_, SEEK_SET) < 0) continue;
+      const int got = ::read(fd_, buffer_, capacity_);
+      if (got < 0) continue;
+      stats.sd_micros += esp_timer_get_time() - start;
+      stats.sd_bytes += got;
+      offset_ += got;
+      return got;
+    }
+    return -1;
+  }
+
   const size_t capacity_;
+  const char* path_ = nullptr;
   int fd_ = -1;
   const uint8_t *mapped_ = nullptr, *flash_ = nullptr, *flash_end_ = nullptr;
   uint8_t* buffer_ = nullptr;
+  uint32_t offset_ = 0;  // in the file, of the next part
   size_t pos_ = 0, filled_ = 0;
 };
 

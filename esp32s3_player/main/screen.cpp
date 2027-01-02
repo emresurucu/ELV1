@@ -226,9 +226,13 @@ void init_screen() {
   ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel, &callbacks, nullptr));
   ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
   ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-  // PSRAM bus: the screen goes before the decoder. The panel's own channel, which the driver does not expose, comes first.
-  for (int i = 0; i < SOC_GDMA_PAIRS_PER_GROUP_MAX; i++)
+  // The screen and the SD card go before the decoder. Without this the decoder's traffic starves the SD card's channel
+  // and reads fail. The drivers do not expose the channels of the panel and the card, so look them up.
+  for (int i = 0; i < SOC_GDMA_PAIRS_PER_GROUP_MAX; i++) {
+    if (GDMA.channel[i].in.peri_sel.sel == SOC_GDMA_TRIG_PERIPH_SPI2) gdma_ll_rx_set_priority(&GDMA, i, 3);
+    if (GDMA.channel[i].out.peri_sel.sel == SOC_GDMA_TRIG_PERIPH_SPI2) gdma_ll_tx_set_priority(&GDMA, i, 3);
     if (GDMA.channel[i].out.peri_sel.sel == SOC_GDMA_TRIG_PERIPH_LCD0) gdma_ll_tx_set_priority(&GDMA, i, 2);
+  }
   screen_dma.set_priority(1);
 }
 
