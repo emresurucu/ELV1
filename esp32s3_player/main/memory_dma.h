@@ -13,7 +13,7 @@
 
 class MemoryDma {
  public:
-  // No priority is set: the panel's own DMA channel is at priority 0; outranking it starves the screen.
+  // Priority is left at 0, the same as the panel's own DMA channel; outranking that one starves the screen.
   void init() {
     gdma_channel_alloc_config_t tx_config = {}, rx_config = {};
     tx_config.direction = GDMA_CHANNEL_DIRECTION_TX;
@@ -36,6 +36,9 @@ class MemoryDma {
       ESP_ERROR_CHECK(gdma_config_transfer(channel, &transfer));
       ESP_ERROR_CHECK(gdma_apply_strategy(channel, &strategy));
     }
+  }
+  void set_priority(int priority) {  // lower than the panel's
+    for (auto channel : {rx_, tx_}) ESP_ERROR_CHECK(gdma_set_priority(channel, priority));
   }
   // Queue copies, then start them together. When writing to PSRAM, dst and n are multiples of 64.
   void IRAM_ATTR add(void* dst, const void* src, uint32_t n) {

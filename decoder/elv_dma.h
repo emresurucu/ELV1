@@ -30,10 +30,10 @@ struct TileDma {
   enum { MAX_PART = 4032 };  // largest multiple of 64 a descriptor can hold
   enum {
     READ_PARTS = int(BANK_BYTES) / MAX_PART + 1,
-    WRITE_PARTS = 2 * (24 * MAXW / MAX_PART + 1),  // luma and chroma of one MB row
+    WRITE_PARTS = 2 * (16 * MAXW / MAX_PART + 1),  // luma and chroma of 16 rows
   };
 
-  // No priority is set: outranking the panel's own DMA channel would starve the screen.
+  // No priority is set (0): the player gives the screen's channels a higher one.
   struct Channel {
     int rx, tx;
     void init() {

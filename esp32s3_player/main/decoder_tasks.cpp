@@ -88,5 +88,8 @@ bool init_decoder() {
 }
 
 void start_decoder() {
-  xTaskCreatePinnedToCore(decoder_task, "decoder", 8192, nullptr, 10, nullptr, 1);
+  // Static stack: the decoder leaves no large free block of internal RAM to allocate one from.
+  static StackType_t stack[4096];
+  static StaticTask_t task;
+  xTaskCreateStaticPinnedToCore(decoder_task, "decoder", sizeof(stack), nullptr, 10, stack, &task, 1);
 }

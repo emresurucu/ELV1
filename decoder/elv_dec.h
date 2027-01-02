@@ -175,7 +175,7 @@ struct Work {
   RowInfo info[2];  // the row being decoded and the next one
 
   uint8_t bank_data[BANKS][BANK_BYTES] __attribute__((aligned(64)));
-  uint8_t staging[24 * MAXW * 3 / 2] __attribute__((aligned(64)));  // finished rows as tiles, on their way to the slot
+  uint8_t staging[16 * MAXW * 3 / 2] __attribute__((aligned(64)));  // finished rows as tiles, on their way to the slot
   TileBank banks[BANKS];
 
   TileScratch scratch;
@@ -908,26 +908,36 @@ struct Decoder {
 
  private:
   void write_row(uint8_t* slot, int my);
+  void write_lines(uint8_t* slot, int first, int skipped, int rows);
 };
 
-// Send the finished rows of the window to the slot, carry the rest to the next MB row.
-ELV_FAST inline void Decoder::write_row(uint8_t* slot, int my) {
+// Send rows of the window to the slot: skipped rows from its top, to frame row first. At most 16, the size of staging.
+ELV_FAST inline void Decoder::write_lines(uint8_t* slot, int first, int skipped, int rows) {
   Work& work = *w;
   const int W = work.W, H = work.H;
-  const bool first_row = my == 0, last_row = my == work.mbh - 1;
-  mover.finish(mover.ctx);  // staging is free
-
-  // The bottom 8 rows (4 in chroma) may still change in the next MB row; above the first MB row there is nothing.
-  const int skipped = first_row ? 8 : 0, rows = 16 + (last_row ? 8 : 0) - skipped, first = my * 16 - 8 + skipped;
-  uint8_t *Y = (uint8_t*)work.window.Y, *U = (uint8_t*)work.window.U, *V = (uint8_t*)work.window.V;
+  const uint8_t *Y = (uint8_t*)work.window.Y, *U = (uint8_t*)work.window.U, *V = (uint8_t*)work.window.V;
   uint8_t *luma = work.staging, *chroma = luma + rows * W;
+  mover.finish(mover.ctx);  // staging is free
   tile_luma(luma, Y + skipped * W, W, rows);
   tile_chroma(chroma, U + skipped * W / 4, V + skipped * W / 4, W / 2, rows / 2);
   mover.write(mover.ctx, slot + first * W, luma, rows * W);
   mover.write(mover.ctx, slot + W * H + first * W / 2, chroma, rows * W / 2);
   mover.write(mover.ctx, 0, 0, 0);
+}
 
-  if (last_row) return;
+// Send the finished rows of the window to the slot, carry the rest to the next MB row.
+ELV_FAST inline void Decoder::write_row(uint8_t* slot, int my) {
+  Work& work = *w;
+  const int W = work.W;
+
+  // The bottom 8 rows (4 in chroma) may still change in the next MB row; above the first MB row there is nothing.
+  const int skipped = my == 0 ? 8 : 0;
+  write_lines(slot, my * 16 - 8 + skipped, skipped, 16 - skipped);
+  if (my == work.mbh - 1) {
+    write_lines(slot, my * 16 + 8, 16, 8);
+    return;
+  }
+  uint8_t *Y = (uint8_t*)work.window.Y, *U = (uint8_t*)work.window.U, *V = (uint8_t*)work.window.V;
   copy_words((PixelWord*)Y, (const PixelWord*)(Y + 16 * W), 8 * W);
   copy_words((PixelWord*)U, (const PixelWord*)(U + 4 * W), 2 * W);
   copy_words((PixelWord*)V, (const PixelWord*)(V + 4 * W), 2 * W);

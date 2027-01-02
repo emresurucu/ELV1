@@ -91,8 +91,11 @@ extern "C" void app_main() {  // runs on core 0; the panel ISR is installed here
   vTaskDelay(pdMS_TO_TICKS(200));
   set_outputs(outputs | EXIO_LCD_RST | EXIO_BACKLIGHT);
 
-  xTaskCreatePinnedToCore(reader_task, "reader", 6144, nullptr, 5, nullptr, 0);
-  xTaskCreatePinnedToCore(audio_task, "audio", 12288, nullptr, 11, nullptr, 0);
+  if (xTaskCreatePinnedToCore(reader_task, "reader", 6144, nullptr, 5, nullptr, 0) != pdPASS ||
+      xTaskCreatePinnedToCore(audio_task, "audio", 12288, nullptr, 11, nullptr, 0) != pdPASS) {
+    printf("out of memory for tasks\n");
+    return;
+  }
   start_decoder();
   vTaskPrioritySet(nullptr, 3);
   run_interface();

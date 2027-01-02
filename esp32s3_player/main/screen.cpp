@@ -12,6 +12,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+#include "hal/gdma_ll.h"
 #include "memory_dma.h"
 #include "player.h"
 #include "ui.h"
@@ -159,7 +160,10 @@ static bool IRAM_ATTR on_bounce_empty(esp_lcd_panel_handle_t, void* buffer, int 
   if (xPortInIsrContext()) {
     BaseType_t woken = pdFALSE;
     xQueueSendFromISR(bounce_requests, &request, &woken);
-    return woken == pdTRUE;
+    // Not left to the driver: at the start of a refresh it ignores the return value, and the task would only run
+    // at the next tick, up to 1 ms later.
+    portYIELD_FROM_ISR(woken);
+    return false;
   }
   xQueueSend(bounce_requests, &request, 0);  // first two buffers during panel startup
   return false;
@@ -222,6 +226,10 @@ void init_screen() {
   ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel, &callbacks, nullptr));
   ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
   ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+  // PSRAM bus: the screen goes before the decoder. The panel's own channel, which the driver does not expose, comes first.
+  for (int i = 0; i < SOC_GDMA_PAIRS_PER_GROUP_MAX; i++)
+    if (GDMA.channel[i].out.peri_sel.sel == SOC_GDMA_TRIG_PERIPH_LCD0) gdma_ll_tx_set_priority(&GDMA, i, 2);
+  screen_dma.set_priority(1);
 }
 
 bool init_screen_buffers() {
